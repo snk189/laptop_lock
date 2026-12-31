@@ -103,6 +103,10 @@ class TestAppLockCore(unittest.TestCase):
             parse_profile_dir_from_command(r'"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 12"'),
             "Profile 12",
         )
+        self.assertEqual(
+            parse_profile_dir_from_command(r'"C:\Program Files\Google\Chrome\Application\chrome.exe" --guest'),
+            "__guest__",
+        )
         profiles = discover_chrome_profiles()
         self.assertGreater(len(profiles), 0)
         last_used = get_last_used_chrome_profile()

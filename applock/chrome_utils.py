@@ -20,10 +20,11 @@ _PROFILE_FLAG_RE = re.compile(
 
 @dataclass
 class ChromeProfileInfo:
-    profile_dir: str      # e.g. "Default", "Profile 12"
+    profile_dir: str      # e.g. "Default", "Profile 12", "__guest__"
     name: str             # e.g. "Personal", "RVCE"
     gaia_name: str = ""
     user_name: str = ""
+    avatar_path: str = ""
 
     @property
     def label(self) -> str:
@@ -63,7 +64,8 @@ def get_last_used_chrome_profile() -> Optional[str]:
 
 def discover_chrome_profiles() -> list[ChromeProfileInfo]:
     """Read Chrome's Local State to enumerate all Chrome profiles (no cookies/tabs/passwords touched)."""
-    local_state = chrome_user_data_dir() / "Local State"
+    ud = chrome_user_data_dir()
+    local_state = ud / "Local State"
     if not local_state.is_file():
         return []
     try:
@@ -75,12 +77,16 @@ def discover_chrome_profiles() -> list[ChromeProfileInfo]:
     for pdir, info in cache.items():
         if not isinstance(info, dict):
             continue
+        pic = ud / pdir / "Google Profile Picture.png"
+        ico = ud / pdir / "Google Profile.ico"
+        avatar = str(pic) if pic.is_file() else (str(ico) if ico.is_file() else "")
         profiles.append(
             ChromeProfileInfo(
                 profile_dir=pdir,
                 name=str(info.get("name") or pdir),
                 gaia_name=str(info.get("gaia_given_name") or info.get("gaia_name") or ""),
                 user_name=str(info.get("user_name") or ""),
+                avatar_path=avatar,
             )
         )
     profiles.sort(key=lambda p: (0 if p.profile_dir == "Default" else 1, p.label.lower()))
@@ -90,6 +96,8 @@ def discover_chrome_profiles() -> list[ChromeProfileInfo]:
 def parse_profile_dir_from_command(cmd: str) -> Optional[str]:
     if not cmd:
         return None
+    if re.search(r'(?:^|\s)--guest(?:\s|$)', cmd, re.IGNORECASE):
+        return "__guest__"
     m = _PROFILE_FLAG_RE.search(cmd)
     if not m:
         return None
@@ -100,8 +108,9 @@ def launch_chrome_profile(profile_dir: str, chrome_exe: Optional[str] = None) ->
     exe = chrome_exe or find_chrome_exe()
     if not exe:
         return False
+    flag = "--guest" if profile_dir == "__guest__" else f"--profile-directory={profile_dir}"
     subprocess.Popen(
-        [exe, f"--profile-directory={profile_dir}"],
+        [exe, flag],
         close_fds=True,
         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
     )

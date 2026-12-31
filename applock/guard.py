@@ -45,6 +45,7 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_SUSPEND_RESUME = 0x0800
 PROCESS_TERMINATE = 0x0001
 DWMWA_CLOAK = 13
+DWMWA_CLOAKED = 14
 
 PROTECTED_EXE_NAMES = {
     "winlogon.exe",
@@ -220,6 +221,19 @@ def _is_chrome_widget_hwnd(hwnd: int) -> bool:
         return False
 
 
+def _is_dwm_cloaked(hwnd: int) -> bool:
+    if _dwmapi is None or not hwnd:
+        return False
+    try:
+        val = ctypes.c_int(0)
+        hr = _dwmapi.DwmGetWindowAttribute(
+            wt.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(val), ctypes.sizeof(val)
+        )
+        return hr == 0 and val.value != 0
+    except Exception:
+        return False
+
+
 def _is_real_toplevel_window(hwnd: int, is_chrome: bool = False) -> bool:
     if not hwnd or not win32gui.IsWindow(hwnd):
         return False
@@ -233,13 +247,15 @@ def _is_real_toplevel_window(hwnd: int, is_chrome: bool = False) -> bool:
         ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
         if ex_style & win32con.WS_EX_TOOLWINDOW:
             return False
-        if is_chrome:
-            return True
-        rect = win32gui.GetWindowRect(hwnd)
-        w = rect[2] - rect[0]
-        h = rect[3] - rect[1]
-        if not win32gui.IsIconic(hwnd) and (w < 100 or h < 70):
+        if _is_dwm_cloaked(hwnd):
             return False
+        # Require real visible window dimensions even for Chrome (ignores 0x0/1x1 ghost helper windows!)
+        if not win32gui.IsIconic(hwnd):
+            rect = win32gui.GetWindowRect(hwnd)
+            w = rect[2] - rect[0]
+            h = rect[3] - rect[1]
+            if w < 150 or h < 100:
+                return False
         return True
     except Exception:
         return False
@@ -811,6 +827,9 @@ class AppLockGuard:
         is_chrome_cls = _is_chrome_widget_hwnd(hwnd)
         if not _is_real_toplevel_window(hwnd, is_chrome=is_chrome_cls):
             return
+        # Never pop a lock prompt just because an unrelated minimized window exists (e.g., Win+D Show Desktop)
+        if win32gui.IsIconic(hwnd):
+            return
 
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
@@ -982,11 +1001,10 @@ class AppLockGuard:
 
         self._win_event_cb_ref = WinEventProcType(_win_event_cb)
         flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        # Hook only FOREGROUND and SHOW (avoid NAMECHANGE/CREATE flood that causes Windows desktop lag!)
         hooks = [
             user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, self._win_event_cb_ref, 0, 0, flags),
             user32.SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, 0, self._win_event_cb_ref, 0, 0, flags),
-            user32.SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, 0, self._win_event_cb_ref, 0, 0, flags),
-            user32.SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, 0, self._win_event_cb_ref, 0, 0, flags),
         ]
 
         msg = wt.MSG()

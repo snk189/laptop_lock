@@ -253,6 +253,7 @@ class AppLockController:
             on_toggle_guard=lambda: self._ui_queue.put(("toggle_guard_tray",)),
             is_guard_enabled=lambda: self.guard.is_enabled,
             on_exit=lambda: self._ui_queue.put(("request_exit",)),
+            hotkey_name=str(self.store.get_setting("lock_all_hotkey", "Ctrl+Alt+L")),
         )
 
     def _on_lock_required(self, rule: LockRule, session_id: str) -> None:
@@ -334,7 +335,12 @@ class AppLockController:
             on_toggle_guard=self._set_guard_enabled,
             on_lock_all=self._lock_all_now,
             on_exit_app=self._request_exit,
+            on_hotkey_change=self._update_hotkey,
         )
+
+    def _update_hotkey(self, hk: str) -> bool:
+        self.tray.set_hotkey(hk)
+        return True
 
     def _set_guard_enabled(self, enabled: bool) -> None:
         self.guard.set_enabled(enabled)
@@ -422,7 +428,7 @@ class AppLockController:
 
     def _warm_launch_chrome_picker(self) -> None:
         from applock.ui import ChromeProfileGateDialog
-        picker = ChromeProfileGateDialog(self.root, self.store)
+        picker = ChromeProfileGateDialog(self.root, self.store, is_session_unlocked=self.guard.is_session_unlocked)
         pdir = picker.selected_profile_dir
         if pdir:
             self._warm_launch_gate("chrome", pdir)

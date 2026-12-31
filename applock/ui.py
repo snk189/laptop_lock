@@ -15,7 +15,7 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 import psutil
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from .chrome_utils import ChromeProfileInfo, discover_chrome_profiles
 from .config_store import (
@@ -50,6 +50,7 @@ from .shortcuts import (
     restore_all_patched_shortcuts,
 )
 from .startup import is_autostart_enabled, set_autostart_enabled
+from .tray import HOTKEY_OPTIONS
 
 # ---------------------------------------------------------------------------
 # Color Palette
@@ -218,7 +219,31 @@ def _apply_ttk_theme(root: tk.Misc) -> None:
         padding=(6, 6),
     )
     style.map("Treeview", background=[("selected", "#24344d")], foreground=[("selected", TEXT)])
-    style.configure("TCombobox", fieldbackground=SURFACE_ALT, background=SURFACE_ALT, foreground=TEXT)
+    style.configure(
+        "TCombobox",
+        fieldbackground=SURFACE_ALT,
+        background=SURFACE_ALT,
+        foreground=TEXT,
+        arrowcolor=TEXT,
+        bordercolor=BORDER,
+        lightcolor=BORDER,
+        darkcolor=BORDER,
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", SURFACE_ALT), ("disabled", SURFACE)],
+        foreground=[("readonly", TEXT), ("disabled", TEXT_MUTED)],
+        selectbackground=[("readonly", SURFACE_ALT)],
+        selectforeground=[("readonly", TEXT)],
+    )
+    try:
+        root.option_add("*TCombobox*Listbox.background", SURFACE_ALT)
+        root.option_add("*TCombobox*Listbox.foreground", TEXT)
+        root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
+    except Exception:
+        pass
+    style.configure("Vertical.TScrollbar", background=SURFACE_ALT, troughcolor=BG, borderwidth=0, arrowcolor=TEXT_MUTED)
 
 
 def _draw_frame_to_photo(frame_bgr: np.ndarray, obs, target_w: int, target_h: int) -> ImageTk.PhotoImage:
@@ -1268,60 +1293,164 @@ class RunningAppPicker:
         self.win.destroy()
 
 
-class ChromeProfileGateDialog:
-    """Shown BEFORE Chrome starts executing when a wrapped generic Chrome shortcut is clicked."""
+def _make_circular_avatar(avatar_path: str, label: str, size: int = 58, bg_hex: str = "#3b82f6") -> ImageTk.PhotoImage:
+    """Load Chrome's profile picture into a crisp anti-aliased circle, or draw a clean initial monogram."""
+    base = None
+    if avatar_path and os.path.isfile(avatar_path):
+        try:
+            im = Image.open(avatar_path).convert("RGBA")
+            im = im.resize((size, size), Image.Resampling.LANCZOS)
+            base = im
+        except Exception:
+            base = None
+    if base is None:
+        base = Image.new("RGBA", (size, size), bg_hex)
+        draw = ImageDraw.Draw(base)
+        ch = (label.strip()[:1] or "U").upper()
+        # Center a clean monogram character using default/scalable PIL font
+        try:
+            from PIL import ImageFont
+            fnt = ImageFont.truetype("segoeuib.ttf", int(size * 0.44))
+        except Exception:
+            fnt = None
+        bbox = draw.textbbox((0, 0), ch, font=fnt)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        draw.text(((size - tw) / 2 - bbox[0], (size - th) / 2 - bbox[1]), ch, fill="#ffffff", font=fnt)
 
-    def __init__(self, parent: tk.Misc, store: ConfigStore):
+    mask = Image.new("L", (size * 2, size * 2), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 2 - 1, size * 2 - 1), fill=255)
+    mask = mask.resize((size, size), Image.Resampling.LANCZOS)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(base, (0, 0), mask)
+    return ImageTk.PhotoImage(out)
+
+
+class ChromeProfileGateDialog:
+    """Chrome-style 'Who's using Chrome?' visual card grid with Guest mode, shown BEFORE Chrome executes."""
+
+    _AVATAR_COLORS = ["#3b82f6", "#10b981", "#8b5cf6", "#f59e0b", "#ec4899", "#06b6d4", "#ef4444"]
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        store: ConfigStore,
+        is_session_unlocked: Optional[Callable[[str, str], bool]] = None,
+    ):
         self.store = store
         self.selected_profile_dir: Optional[str] = None
+        self._avatar_refs: list[ImageTk.PhotoImage] = []
+
         self.win = tk.Toplevel(parent)
-        self.win.title("AppLock Guard — Choose Chrome Profile")
+        self.win.title("Who's using Chrome? — AppLock Guard")
         self.win.configure(bg=BG)
         _apply_ttk_theme(self.win)
+        self.win.bind("<Escape>", lambda _e: self.win.destroy())
 
-        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        card.pack(fill="both", expand=True, padx=14, pady=14)
+        # Footer bar packed FIRST so Guest & Cancel are always visible
+        footer = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        footer.pack(side="bottom", fill="x")
+        f_inner = tk.Frame(footer, bg=SURFACE)
+        f_inner.pack(fill="x", padx=22, pady=12)
 
-        brow = tk.Frame(card, bg=SURFACE)
-        brow.pack(side="bottom", fill="x", padx=16, pady=(8, 14))
-        _btn(brow, "Cancel", self.win.destroy, bg=SURFACE_ALT, hover="#283548").pack(side="left")
-        _btn(brow, "Open Selected Profile", self._choose, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="right")
+        guest_rule = store.get_chrome_rule("__guest__")
+        guest_lbl = "Guest (Locked)" if (guest_rule and guest_rule.enabled) else "Guest Mode"
+        _btn(f_inner, f"👤  {guest_lbl}", lambda: self._pick("__guest__"), bg=SURFACE_ALT, hover="#283548", bold=True).pack(side="left")
+        _btn(f_inner, "Cancel", self.win.destroy, bg=SURFACE_ALT, hover="#283548").pack(side="right")
 
-        tk.Label(card, text="Choose Chrome Profile to Open", bg=SURFACE, fg=TEXT, font=(FONT, 13, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
-        tk.Label(card, text="Chrome has not started yet. Locked profiles will ask for Face ID / Password first.", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=16, pady=(0, 10))
+        # Header
+        hdr = tk.Frame(self.win, bg=BG)
+        hdr.pack(fill="x", padx=26, pady=(20, 12))
+        tk.Label(hdr, text="Who's using Chrome?", bg=BG, fg=TEXT, font=(FONT, 19, "bold")).pack()
+        tk.Label(
+            hdr,
+            text="Select a profile to launch — locked profiles verify Camera Face ID or Password before Chrome opens.",
+            bg=BG,
+            fg=TEXT_MUTED,
+            font=(FONT, 9),
+        ).pack(pady=(4, 0))
 
-        cols = ("name", "dir", "status")
-        self._tree = ttk.Treeview(card, columns=cols, show="headings", height=10)
-        self._tree.heading("name", text="Profile")
-        self._tree.heading("dir", text="Folder")
-        self._tree.heading("status", text="Status")
-        self._tree.column("name", width=240)
-        self._tree.column("dir", width=110)
-        self._tree.column("status", width=110)
-        self._tree.pack(fill="both", expand=True, padx=16, pady=(0, 6))
-        self._tree.bind("<Double-1>", lambda _e: self._choose())
+        # Scrollable grid area
+        body = tk.Frame(self.win, bg=BG)
+        body.pack(fill="both", expand=True, padx=18, pady=(4, 10))
+        canvas = tk.Canvas(body, bg=BG, highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        grid_frame = tk.Frame(canvas, bg=BG)
+        win_id = canvas.create_window((0, 0), window=grid_frame, anchor="nw")
+        canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        grid_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win_id, width=e.width))
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units") if canvas.winfo_exists() else None)
 
         rules = {r.key: r for r in store.list_chrome_rules()}
         profiles = discover_chrome_profiles()
-        for p in profiles:
+        cols = 3
+        for idx, p in enumerate(profiles):
             r = rules.get(p.profile_dir)
-            st = "LOCKED" if (r and r.enabled) else "Not Locked"
-            self._tree.insert("", "end", iid=p.profile_dir, values=(p.label, p.profile_dir, st))
-        if profiles:
-            self._tree.selection_set(profiles[0].profile_dir)
-            self._tree.focus(profiles[0].profile_dir)
+            is_locked = bool(r and r.enabled)
+            is_open = bool(is_session_unlocked and is_session_unlocked("chrome", p.profile_dir))
 
-        _bind_submit(self.win, self._choose, (self._tree,))
-        _autosize_and_center(self.win, 520, 420)
-        self.win.after(40, lambda: _force_foreground_focus(self.win, self._tree))
+            row_i, col_i = divmod(idx, cols)
+            grid_frame.columnconfigure(col_i, weight=1, uniform="profcol")
+
+            card = tk.Frame(
+                grid_frame,
+                bg=SURFACE,
+                highlightthickness=1,
+                highlightbackground=BORDER,
+                cursor="hand2",
+            )
+            card.grid(row=row_i, column=col_i, padx=8, pady=8, sticky="nsew")
+
+            photo = _make_circular_avatar(
+                p.avatar_path,
+                p.name or p.profile_dir,
+                size=60,
+                bg_hex=self._AVATAR_COLORS[idx % len(self._AVATAR_COLORS)],
+            )
+            self._avatar_refs.append(photo)
+
+            av_lbl = tk.Label(card, image=photo, bg=SURFACE, cursor="hand2")
+            av_lbl.pack(pady=(16, 8))
+
+            name_lbl = tk.Label(card, text=p.name or p.profile_dir, bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold"), wraplength=180, cursor="hand2")
+            name_lbl.pack(padx=10)
+
+            sub_txt = p.user_name or p.gaia_name or p.profile_dir
+            sub_lbl = tk.Label(card, text=sub_txt, bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 8), wraplength=180, cursor="hand2")
+            sub_lbl.pack(padx=10, pady=(1, 8))
+
+            if is_open:
+                badge_txt, badge_bg, badge_fg = "OPEN", SUCCESS, TEXT
+            elif is_locked:
+                badge_txt, badge_bg, badge_fg = "LOCKED", ACCENT, TEXT
+            else:
+                badge_txt, badge_bg, badge_fg = "Unlocked", SURFACE_ALT, TEXT_MUTED
+
+            badge = tk.Label(card, text=badge_txt, bg=badge_bg, fg=badge_fg, font=(FONT, 8, "bold"), padx=10, pady=2, cursor="hand2")
+            badge.pack(pady=(0, 14))
+
+            def _bind_card(widget, pdir=p.profile_dir, c=card, widgets=(card, av_lbl, name_lbl, sub_lbl)):
+                widget.bind("<Button-1>", lambda _e: self._pick(pdir))
+                widget.bind("<Enter>", lambda _e: (c.config(highlightbackground=ACCENT, bg="#1b2436"), [w.config(bg="#1b2436") for w in widgets[1:]]))
+                widget.bind("<Leave>", lambda _e: (c.config(highlightbackground=BORDER, bg=SURFACE), [w.config(bg=SURFACE) for w in widgets[1:]]))
+
+            for w in (card, av_lbl, name_lbl, sub_lbl, badge):
+                _bind_card(w)
+
+        _autosize_and_center(self.win, 760, 560)
+        self.win.after(40, lambda: _force_foreground_focus(self.win))
         self.win.grab_set()
         parent.wait_window(self.win)
 
-    def _choose(self) -> None:
-        sel = self._tree.selection()
-        if not sel:
-            return
-        self.selected_profile_dir = str(sel[0])
+    def _pick(self, pdir: str) -> None:
+        self.selected_profile_dir = pdir
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
         self.win.destroy()
 
 
@@ -1340,6 +1469,7 @@ class DashboardWindow:
         on_toggle_guard: Callable[[bool], None],
         on_lock_all: Callable[[], None],
         on_exit_app: Callable[[], None],
+        on_hotkey_change: Optional[Callable[[str], bool]] = None,
     ):
         self.parent = parent
         self.store = store
@@ -1349,6 +1479,7 @@ class DashboardWindow:
         self.on_toggle_guard = on_toggle_guard
         self.on_lock_all = on_lock_all
         self.on_exit_app = on_exit_app
+        self.on_hotkey_change = on_hotkey_change
 
         self._profiles: list[ChromeProfileInfo] = []
 
@@ -1356,8 +1487,8 @@ class DashboardWindow:
         self.win.title("AppLock Guard — Dashboard")
         self.win.configure(bg=BG)
         _apply_ttk_theme(self.win)
-        _autosize_and_center(self.win, 920, 650)
-        self.win.minsize(820, 560)
+        _autosize_and_center(self.win, 960, 690)
+        self.win.minsize(840, 580)
 
         self._build_header()
 
@@ -1395,7 +1526,9 @@ class DashboardWindow:
 
         right = tk.Frame(hdr, bg=SURFACE)
         right.pack(side="right", padx=16, pady=10)
-        _btn(right, "Lock All Open Now (Ctrl+Alt+L)", self._do_lock_all, bg=WARNING, fg="#0b1120", hover="#d97706", bold=True).pack(side="left", padx=4)
+        hk = str(self.store.get_setting("lock_all_hotkey", "Ctrl+Alt+L"))
+        self._lock_all_btn = _btn(right, f"Lock All Open Now ({hk})", self._do_lock_all, bg=WARNING, fg="#0b1120", hover="#d97706", bold=True)
+        self._lock_all_btn.pack(side="left", padx=4)
         self._toggle_btn = _btn(right, "Pause", self._do_toggle_guard, bg=SURFACE_ALT, hover="#283548")
         self._toggle_btn.pack(side="left", padx=4)
         _btn(right, "Quit Guard", self.on_exit_app, bg=DANGER, hover="#dc2626").pack(side="left", padx=(4, 0))
@@ -1473,13 +1606,32 @@ class DashboardWindow:
         self._app_tree.pack(fill="both", expand=True, padx=4, pady=(0, 4))
         self._app_tree.bind("<Double-1>", lambda _e: self._app_edit())
 
-    # --- Face ID & Security Tab ---
+    # --- Face ID & Security Tab (Scrollable!) ---
     def _build_face_tab(self) -> None:
-        container = tk.Frame(self._tab_face, bg=BG)
-        container.pack(fill="both", expand=True, padx=6, pady=12)
+        outer = tk.Frame(self._tab_face, bg=BG)
+        outer.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        container = tk.Frame(canvas, bg=BG)
+        win_id = canvas.create_window((0, 0), window=container, anchor="nw")
+        canvas.configure(yscrollcommand=vbar.set)
+
+        vbar.pack(side="right", fill="y", pady=8)
+        canvas.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=8)
+
+        container.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win_id, width=e.width - 8))
+
+        def _on_wheel(event):
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_wheel))
+        canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
 
         fcard = tk.Frame(container, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        fcard.pack(fill="x", pady=(0, 10))
+        fcard.pack(fill="x", pady=(4, 10), padx=(0, 6))
         tk.Label(fcard, text="Strict Camera Face ID (No Windows Hello PIN)", bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w", padx=16, pady=(12, 2))
         self._face_info = tk.Label(fcard, text="", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9))
         self._face_info.pack(anchor="w", padx=16, pady=(0, 10))
@@ -1495,7 +1647,7 @@ class DashboardWindow:
         cam_cb.bind("<<ComboboxSelected>>", lambda _e: self.store.update_settings({"camera_index": int(self._cam_idx_var.get())}))
 
         scard = tk.Frame(container, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        scard.pack(fill="x", pady=(0, 10))
+        scard.pack(fill="x", pady=(0, 10), padx=(0, 6))
         tk.Label(scard, text="Security & Protection Settings", bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w", padx=16, pady=(12, 6))
 
         srow1 = tk.Frame(scard, bg=SURFACE)
@@ -1524,6 +1676,16 @@ class DashboardWindow:
             "liveness_mode": self._live_var.get(),
             "require_liveness": self._live_var.get() != "off",
         }))
+
+        hk_row = tk.Frame(scard, bg=SURFACE)
+        hk_row.pack(fill="x", padx=16, pady=(6, 4))
+        tk.Label(hk_row, text="Lock All Keyboard Shortcut:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
+        self._hk_var = tk.StringVar(value=str(self.store.get_setting("lock_all_hotkey", "Ctrl+Alt+L")))
+        hk_cb = ttk.Combobox(hk_row, textvariable=self._hk_var, values=list(HOTKEY_OPTIONS.keys()), width=14, state="readonly")
+        hk_cb.pack(side="left", padx=10)
+        self._hk_status = tk.Label(hk_row, text="(Active globally)", bg=SURFACE, fg=SUCCESS, font=(FONT, 8, "bold"))
+        self._hk_status.pack(side="left")
+        hk_cb.bind("<<ComboboxSelected>>", lambda _e: self._change_hotkey())
 
         self._min_relock_var = tk.BooleanVar(value=bool(self.store.get_setting("relock_on_minimize", False)))
         tk.Checkbutton(
@@ -1637,7 +1799,9 @@ class DashboardWindow:
                 self._tb_status_lbl.config(text="Taskbar Chrome Shortcut: NOT WRAPPED — click 'Wrap Chrome Shortcuts' below for pre-launch lock", fg=WARNING)
         for i in self._chrome_tree.get_children():
             self._chrome_tree.delete(i)
-        self._profiles = discover_chrome_profiles()
+        self._profiles = discover_chrome_profiles() + [
+            ChromeProfileInfo(profile_dir="__guest__", name="Guest Mode", gaia_name="Optional lock for Chrome Guest")
+        ]
         rules = {r.key: r for r in self.store.list_chrome_rules()}
         seen = set()
         for p in self._profiles:
@@ -1899,6 +2063,17 @@ class DashboardWindow:
     def _restore_shortcuts(self) -> None:
         n = restore_all_patched_shortcuts(self.store)
         messagebox.showinfo("Shortcuts Restored", f"Restored {n} original shortcut(s).", parent=self.win)
+
+    def _change_hotkey(self) -> None:
+        hk = self._hk_var.get()
+        self.store.update_settings({"lock_all_hotkey": hk})
+        self._lock_all_btn.config(text=f"Lock All Open Now ({hk})")
+        if self.on_hotkey_change:
+            ok = self.on_hotkey_change(hk)
+            self._hk_status.config(
+                text="(Active globally)" if ok else "(Conflict — try another)",
+                fg=SUCCESS if ok else WARNING,
+            )
 
     def _create_desktop_controls(self) -> None:
         dash_lnk, lock_lnk = create_control_shortcuts(self.app_entry)

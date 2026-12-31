@@ -18,10 +18,20 @@ ID_EXIT = 1004
 ID_HOTKEY_LOCK_ALL = 1
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+WM_REBIND_HOTKEY = win32con.WM_USER + 21
+
+HOTKEY_OPTIONS = {
+    "Ctrl+Alt+L": (MOD_CONTROL | MOD_ALT, ord("L")),
+    "Ctrl+Shift+L": (MOD_CONTROL | MOD_SHIFT, ord("L")),
+    "Ctrl+Alt+K": (MOD_CONTROL | MOD_ALT, ord("K")),
+    "Alt+Shift+L": (MOD_ALT | MOD_SHIFT, ord("L")),
+}
 
 
 class TrayIcon:
-    """Runs a Windows notification area icon in its own daemon message-loop thread."""
+    """Runs a Windows notification area icon + global Lock All hotkey in its own daemon thread."""
 
     def __init__(
         self,
@@ -31,6 +41,7 @@ class TrayIcon:
         on_toggle_guard: Callable[[], None],
         is_guard_enabled: Callable[[], bool],
         on_exit: Callable[[], None],
+        hotkey_name: str = "Ctrl+Alt+L",
     ):
         self.tooltip = tooltip
         self.on_open_dashboard = on_open_dashboard
@@ -38,6 +49,8 @@ class TrayIcon:
         self.on_toggle_guard = on_toggle_guard
         self.is_guard_enabled = is_guard_enabled
         self.on_exit = on_exit
+        self.hotkey_name = hotkey_name if hotkey_name in HOTKEY_OPTIONS else "Ctrl+Alt+L"
+        self.hotkey_active = False
         self._hwnd: int = 0
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -82,11 +95,34 @@ class TrayIcon:
     def refresh_status(self) -> None:
         self._update_icon()
 
+    def set_hotkey(self, hotkey_name: str) -> None:
+        if hotkey_name in HOTKEY_OPTIONS:
+            self.hotkey_name = hotkey_name
+            if self._hwnd:
+                try:
+                    win32gui.PostMessage(self._hwnd, WM_REBIND_HOTKEY, 0, 0)
+                except Exception:
+                    pass
+
+    def _register_hotkey(self) -> None:
+        if not self._hwnd:
+            return
+        user32 = ctypes.windll.user32
+        try:
+            user32.UnregisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL)
+        except Exception:
+            pass
+        mod, vk = HOTKEY_OPTIONS.get(self.hotkey_name, (MOD_CONTROL | MOD_ALT, ord("L")))
+        try:
+            self.hotkey_active = bool(user32.RegisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL, mod, vk))
+        except Exception:
+            self.hotkey_active = False
+
     def _show_menu(self) -> None:
         menu = win32gui.CreatePopupMenu()
         enabled = self.is_guard_enabled()
         win32gui.AppendMenu(menu, win32con.MF_STRING, ID_OPEN_DASHBOARD, "Open AppLock Dashboard...")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_LOCK_ALL, "Lock All Open Now  (Ctrl+Alt+L)")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_LOCK_ALL, f"Lock All Open Now  ({self.hotkey_name})")
         win32gui.AppendMenu(
             menu,
             win32con.MF_STRING,
@@ -127,6 +163,9 @@ class TrayIcon:
                 threading.Thread(target=self.on_toggle_guard, daemon=True).start()
             elif cmd == ID_EXIT:
                 threading.Thread(target=self.on_exit, daemon=True).start()
+            return 0
+        elif msg == WM_REBIND_HOTKEY:
+            self._register_hotkey()
             return 0
         elif msg == win32con.WM_HOTKEY:
             if wparam == ID_HOTKEY_LOCK_ALL:
@@ -172,10 +211,6 @@ class TrayIcon:
             f"{self.tooltip} ({'Active' if enabled else 'Paused'})"[:127],
         )
         win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
-        try:
-            # Register global Ctrl+Alt+L hotkey for Lock All Open Now
-            ctypes.windll.user32.RegisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL, MOD_CONTROL | MOD_ALT, ord("L"))
-        except Exception:
-            pass
+        self._register_hotkey()
         self._ready.set()
         win32gui.PumpMessages()

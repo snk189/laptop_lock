@@ -54,6 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "start_with_windows": False,
         "guard_enabled": True,
         "max_failed_attempts": 5,
+        "lock_all_hotkey": "Ctrl+Alt+L",
     },
     # Encoded SFace 128-d L2-normalized embeddings (no raw photos stored)
     "face_embeddings": [],

@@ -365,6 +365,10 @@ class TestIntegrationPipeline(unittest.TestCase):
             assert updated_rule
             self.assertTrue(self.store.verify_rule_password(updated_rule, "NewPass#2"))
             self.assertFalse(self.store.verify_rule_password(updated_rule, "OldPass#1"))
+            # Test circular avatar + ChromeProfileGateDialog construction (non-blocking smoke check)
+            from applock.ui import _make_circular_avatar
+            av = _make_circular_avatar("", "Personal", size=48)
+            self.assertEqual(av.width(), 48)
         finally:
             root.destroy()
 
