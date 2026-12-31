@@ -252,6 +252,7 @@ class AppLockController:
         self._intruder_dlg = None
         self._breach_dlg = None
         self._master_prompt_open = False
+        self._cam_perm_open = False
         self._exiting = False
 
         enable_dpi_awareness()
@@ -720,24 +721,31 @@ class AppLockController:
             self._dashboard.refresh_all()
 
     def _handle_camera_permission(self, evt) -> None:
+        if self._cam_perm_open or self._master_prompt_open:
+            self.root.after(150, lambda: self._handle_camera_permission(evt))
+            return
         from applock.ui import CameraPermissionDialog
 
-        detail = f"Executable / Package: {evt.exe_path}"
-        dlg = CameraPermissionDialog(
-            parent=self.root,
-            store=self.store,
-            app_name=evt.display_name,
-            app_detail=detail,
-            rate_key=f"cam:{evt.app_key}",
-        )
-        if dlg.decision == "allow_session":
-            self.camera_guard.resolve_allow(evt.app_key)
-        elif dlg.decision == "deny_always":
-            self.camera_guard.resolve_deny(evt.app_key, deny_always=True)
-        else:
-            self.camera_guard.resolve_deny(evt.app_key, deny_always=False)
-        if self._dashboard and self._dashboard.win.winfo_exists():
-            self._dashboard.refresh_all()
+        self._cam_perm_open = True
+        try:
+            detail = f"Executable / Package: {evt.exe_path}"
+            dlg = CameraPermissionDialog(
+                parent=self.root,
+                store=self.store,
+                app_name=evt.display_name,
+                app_detail=detail,
+                rate_key=f"cam:{evt.app_key}",
+            )
+            if dlg.decision == "allow_session":
+                self.camera_guard.resolve_allow(evt.app_key)
+            elif dlg.decision == "deny_always":
+                self.camera_guard.resolve_deny(evt.app_key, deny_always=True)
+            else:
+                self.camera_guard.resolve_deny(evt.app_key, deny_always=False)
+            if self._dashboard and self._dashboard.win.winfo_exists():
+                self._dashboard.refresh_all()
+        finally:
+            self._cam_perm_open = False
 
     def _process_queue(self) -> None:
         if self._exiting:

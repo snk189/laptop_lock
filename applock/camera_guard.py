@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import os
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -61,6 +62,7 @@ DEDICATED_CAMERA_EXE_NAMES = {
     "youcam.exe": "YouCam",
 }
 
+# Never put terminals (cmd/powershell/WindowsTerminal) here so malware disguising as a terminal is still caught!
 IDLE_DLL_PRELOAD_EXEMPT = BROWSER_EXE_BASES | SYSTEM_CAMERA_EXEMPT_EXES | {
     "antigravity.exe",
     "code.exe",
@@ -84,6 +86,8 @@ class CameraAccessEvent:
     pids: set[int] = field(default_factory=set)
     capture_pids: set[int] = field(default_factory=set)
     suspended_pids: set[int] = field(default_factory=set)
+    relaunch_on_allow: bool = False
+    relaunch_uri: str = ""
 
 
 def _get_process_package_family_name(pid: int) -> str:
@@ -255,7 +259,6 @@ def scan_live_camera_processes(
                     found_map[app_key] = (label, exe, is_pkg, set())
                 found_map[app_key][3].add(pid)
             elif checked_idle_pids is not None:
-                # Only mark checked if process has settled (>1.5s old) so fresh scripts can load cv2
                 if time.time() - proc.create_time() > 2.0:
                     checked_idle_pids.add(pid)
         except Exception:
@@ -305,7 +308,7 @@ def _find_pids_for_consumer(
 
 
 def _close_uwp_camera_frame(title_hint: str) -> None:
-    """Close any ApplicationFrameWindow hosting the denied UWP Camera app."""
+    """Close any ApplicationFrameWindow hosting the UWP Camera app."""
     if os.name != "nt":
         return
     hint = title_hint.lower()
@@ -368,6 +371,25 @@ class CameraPrivacyGuard:
             for pid in evt.suspended_pids:
                 _resume_pid(pid)
 
+    def _relaunch_allowed_camera_app(self, evt: CameraAccessEvent) -> None:
+        if os.name != "nt" or not evt.relaunch_on_allow:
+            return
+        try:
+            if evt.relaunch_uri:
+                if evt.relaunch_uri.startswith("shell:"):
+                    subprocess.Popen(["explorer.exe", evt.relaunch_uri], close_fds=True)
+                else:
+                    os.startfile(evt.relaunch_uri)  # type: ignore[attr-defined]
+            elif evt.exe_path and os.path.isfile(evt.exe_path):
+                subprocess.Popen(
+                    [evt.exe_path],
+                    cwd=str(Path(evt.exe_path).parent),
+                    close_fds=True,
+                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                )
+        except Exception:
+            pass
+
     def resolve_allow(self, app_key: str) -> None:
         with self._lock:
             evt = self._pending.pop(app_key, None)
@@ -376,6 +398,8 @@ class CameraPrivacyGuard:
         if evt is not None:
             for pid in evt.suspended_pids:
                 _resume_pid(pid)
+            if evt.relaunch_on_allow:
+                self._relaunch_allowed_camera_app(evt)
             self.store.log_event(
                 "camera_allowed_session",
                 "camera",
@@ -437,13 +461,12 @@ class CameraPrivacyGuard:
     def _poll_once(self) -> None:
         if not self.is_guard_enabled() or not bool(self.store.get_setting("camera_privacy_guard", True)):
             return
-        # Never compete for CPU or camera when AppLock itself is scanning Face ID
         if is_applock_using_camera():
             return
 
         self._poll_count += 1
-        check_consent = (self._poll_count % 12 == 1)
-        check_dlls = (self._poll_count % 24 == 1)
+        check_consent = (self._poll_count % 10 == 1)
+        check_dlls = (self._poll_count % 20 == 1)
         if len(self._checked_idle_pids) > 500:
             self._checked_idle_pids = {p for p in self._checked_idle_pids if psutil.pid_exists(p)}
 
@@ -471,7 +494,7 @@ class CameraPrivacyGuard:
             for k in list(self._session_allowed):
                 if k in active_keys:
                     self._session_allowed[k] = now
-                elif now - self._session_allowed[k] > 3.5:
+                elif now - self._session_allowed[k] > 5.0:
                     self._session_allowed.pop(k, None)
             for k in list(self._recently_denied):
                 if now >= self._recently_denied[k]:
@@ -493,6 +516,15 @@ class CameraPrivacyGuard:
             if not pids:
                 continue
 
+            base = os.path.basename(exe_path).lower()
+            is_dedicated = base in DEDICATED_CAMERA_EXE_NAMES
+            relaunch_uri = ""
+            if is_packaged:
+                if app_key.startswith("microsoft.windowscamera_"):
+                    relaunch_uri = "microsoft.windows.camera:"
+                elif "_" in app_key:
+                    relaunch_uri = f"shell:AppsFolder\\{app_key}!App"
+
             evt = CameraAccessEvent(
                 app_key=app_key,
                 display_name=display_name,
@@ -500,6 +532,8 @@ class CameraPrivacyGuard:
                 is_packaged=is_packaged,
                 pids=pids,
                 capture_pids=cap_pids,
+                relaunch_on_allow=is_dedicated,
+                relaunch_uri=relaunch_uri,
             )
 
             if self.store.is_camera_blocked(app_key):
@@ -507,10 +541,14 @@ class CameraPrivacyGuard:
                 self.store.log_event("camera_blocked_always", "camera", display_name, "auto_denied")
                 continue
 
-            targets = cap_pids if cap_pids else pids
-            for pid in targets:
-                if _suspend_pid(pid):
-                    evt.suspended_pids.add(pid)
+            if is_dedicated:
+                # Close dedicated camera app BEFORE popping CameraPermissionDialog so hardware webcam is freed for Face ID!
+                self._kill_camera_event(evt)
+            else:
+                targets = cap_pids if cap_pids else pids
+                for pid in targets:
+                    if _suspend_pid(pid):
+                        evt.suspended_pids.add(pid)
 
             with self._lock:
                 self._pending[app_key] = evt
@@ -529,4 +567,4 @@ class CameraPrivacyGuard:
                 self._poll_once()
             except Exception:
                 pass
-            time.sleep(0.025)
+            time.sleep(0.05)

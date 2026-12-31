@@ -655,6 +655,7 @@ class TestIntegrationPipeline(unittest.TestCase):
         """Verify CameraPrivacyGuard detects external webcam users, exempts AppLock/system, and handles Allow/Trust/Deny."""
         from applock.camera_guard import (
             DEDICATED_CAMERA_EXE_NAMES,
+            IDLE_DLL_PRELOAD_EXEMPT,
             CameraAccessEvent,
             CameraPrivacyGuard,
             scan_active_webcam_consumers,
@@ -666,6 +667,9 @@ class TestIntegrationPipeline(unittest.TestCase):
         active_now = scan_active_webcam_consumers()
         self.assertIsInstance(active_now, list)
         self.assertIn("windowscamera.exe", DEDICATED_CAMERA_EXE_NAMES)
+        self.assertNotIn("windowsterminal.exe", IDLE_DLL_PRELOAD_EXEMPT)
+        self.assertNotIn("cmd.exe", IDLE_DLL_PRELOAD_EXEMPT)
+        self.assertNotIn("powershell.exe", IDLE_DLL_PRELOAD_EXEMPT)
         self.assertIsInstance(scan_live_camera_processes(os.getpid(), check_dlls=True), list)
 
         events: list[CameraAccessEvent] = []

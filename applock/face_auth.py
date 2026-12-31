@@ -96,24 +96,20 @@ def is_applock_using_camera() -> bool:
 
 
 def open_camera_with_frame(index: int = 0) -> tuple[Optional[cv2.VideoCapture], Optional[np.ndarray]]:
-    """Open camera as fast as possible (MSMF MJPG -> DSHOW -> MSMF) and return (cap, first_frame)."""
+    """Open camera as fast as possible (MSMF native -> DSHOW) without FOURCC renegotiation lag."""
     attempts = (
         [
-            (cv2.CAP_MSMF, True),
-            (cv2.CAP_DSHOW, False),
-            (cv2.CAP_MSMF, False),
+            cv2.CAP_MSMF,
+            cv2.CAP_DSHOW,
         ]
         if os.name == "nt"
-        else [(cv2.CAP_ANY, False)]
+        else [cv2.CAP_ANY]
     )
-    mjpg = cv2.VideoWriter_fourcc(*"MJPG")
-    for backend, use_mjpg in attempts:
+    for backend in attempts:
         cap = None
         try:
             cap = cv2.VideoCapture(index, backend)
             if cap is not None and cap.isOpened():
-                if use_mjpg:
-                    cap.set(cv2.CAP_PROP_FOURCC, mjpg)
                 ok, frame = cap.read()
                 if ok and frame is not None and frame.size > 0:
                     return cap, frame
