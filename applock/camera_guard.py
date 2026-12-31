@@ -218,11 +218,14 @@ def scan_active_browser_camera_consumers(
     own_pid: int,
     prev_ctx: dict[int, int],
     frameserver_active: Optional[bool] = None,
+    streaks: Optional[dict[int, int]] = None,
+    required_streak: int = 3,
 ) -> list[tuple[str, str, str, bool, set[int], set[int]]]:
     """Detect browsers (Chrome/Edge/Brave/Comet) actively streaming webcam via VideoCaptureService.
 
-    Requires Windows FrameServer running + active context-switch pumping on the utility
-    video_capture process so idle preloaded VideoCaptureService processes never false-trigger.
+    Requires Windows FrameServer running + sustained frame-pumping activity across multiple
+    consecutive polls so Chrome profile startups, enumerations, and lingering FrameServer sessions
+    never false-trigger.
     """
     if os.name != "nt":
         return []
@@ -230,6 +233,8 @@ def scan_active_browser_camera_consumers(
         frameserver_active = _is_frameserver_running()
     if not frameserver_active:
         prev_ctx.clear()
+        if streaks is not None:
+            streaks.clear()
         return []
     if _kernel32 is None:
         return []
@@ -255,6 +260,7 @@ def scan_active_browser_camera_consumers(
 
     seen_vcs_pids: set[int] = set()
     active_by_key: dict[str, tuple[str, str, bool, set[int], set[int]]] = {}
+    req = max(1, int(required_streak))
     for pid, _name in browser_pids:
         cmd = _query_cmdline_fast(pid) or ""
         if not _is_browser_capture_cmd(cmd):
@@ -267,7 +273,14 @@ def scan_active_browser_camera_consumers(
             prev = prev_ctx.get(pid)
             prev_ctx[pid] = total_ctx
             delta = (total_ctx - prev) if prev is not None else 0
-            if prev is not None and delta >= 6:
+            if prev is not None and delta >= 8:
+                cur_streak = (streaks.get(pid, 0) + 1) if streaks is not None else req
+            else:
+                cur_streak = 0
+            if streaks is not None:
+                streaks[pid] = cur_streak
+
+            if cur_streak >= req:
                 exe = proc.exe() or _query_exe_fast(pid) or _name
                 app_key = normalize_exe_path(exe)
                 label = _friendly_camera_name(app_key, exe, False)
@@ -281,6 +294,10 @@ def scan_active_browser_camera_consumers(
     for old_pid in list(prev_ctx):
         if old_pid not in seen_vcs_pids:
             prev_ctx.pop(old_pid, None)
+    if streaks is not None:
+        for old_pid in list(streaks):
+            if old_pid not in seen_vcs_pids:
+                streaks.pop(old_pid, None)
 
     return [(k, v[0], v[1], v[2], v[3], v[4]) for k, v in active_by_key.items()]
 
@@ -444,6 +461,9 @@ class CameraPrivacyGuard:
         self._pending: dict[str, CameraAccessEvent] = {}
         self._checked_idle_pids: set[int] = set()
         self._browser_ctx_prev: dict[int, int] = {}
+        self._browser_streaks: dict[int, int] = {}
+        self._was_applock_cam: bool = False
+        self._last_applock_cam_end: float = 0.0
 
     def start(self) -> None:
         if self._running:
@@ -527,7 +547,8 @@ class CameraPrivacyGuard:
     def resolve_deny(self, app_key: str, deny_always: bool = False) -> None:
         with self._lock:
             evt = self._pending.pop(app_key, None)
-            self._recently_denied[app_key] = time.monotonic() + 2.5
+            self._recently_denied[app_key] = time.monotonic() + 4.0
+            self._browser_streaks.clear()
         if deny_always:
             self.store.add_camera_blocked_app(app_key)
         if evt is None:
@@ -562,13 +583,20 @@ class CameraPrivacyGuard:
     def _poll_once(self) -> None:
         if not self.is_guard_enabled() or not bool(self.store.get_setting("camera_privacy_guard", True)):
             return
+        now = time.monotonic()
         if is_applock_using_camera():
+            self._was_applock_cam = True
+            self._browser_streaks.clear()
             return
+        if self._was_applock_cam:
+            self._was_applock_cam = False
+            self._last_applock_cam_end = now
+            self._browser_prev_clear()
 
         self._poll_count += 1
         frameserver_active = _is_frameserver_running()
         check_consent = (self._poll_count % 3 == 1)
-        check_dlls = frameserver_active or (self._poll_count % 6 == 1)
+        check_dlls = (self._poll_count % 10 == 1)
         if len(self._checked_idle_pids) > 500:
             self._checked_idle_pids = {p for p in self._checked_idle_pids if psutil.pid_exists(p)}
 
@@ -579,11 +607,14 @@ class CameraPrivacyGuard:
                 if pids:
                     candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
 
-        if frameserver_active:
+        if frameserver_active and not self._pending:
+            req_streak = 4 if (now - self._last_applock_cam_end) < 6.0 else 3
             for app_key, label, exe_path, is_pkg, pids, cap_pids in scan_active_browser_camera_consumers(
                 self._own_pid,
                 self._browser_ctx_prev,
                 frameserver_active=True,
+                streaks=self._browser_streaks,
+                required_streak=req_streak,
             ):
                 if app_key not in candidates:
                     candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
@@ -591,7 +622,7 @@ class CameraPrivacyGuard:
                     candidates[app_key][3].update(pids)
                     candidates[app_key][4].update(cap_pids)
         else:
-            self._browser_ctx_prev.clear()
+            self._browser_prev_clear()
 
         for app_key, label, exe_path, is_pkg, pids in scan_live_camera_processes(
             self._own_pid,
@@ -679,10 +710,14 @@ class CameraPrivacyGuard:
             except Exception:
                 self.resolve_deny(evt.app_key)
 
+    def _browser_prev_clear(self) -> None:
+        self._browser_ctx_prev.clear()
+        self._browser_streaks.clear()
+
     def _poll_loop(self) -> None:
         while self._running:
             try:
                 self._poll_once()
             except Exception:
                 pass
-            time.sleep(0.15)
+            time.sleep(0.22)

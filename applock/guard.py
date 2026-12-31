@@ -850,7 +850,7 @@ class AppLockGuard:
                     self._scan_processes()
             except Exception:
                 pass
-            interval_ms = max(35, min(120, int(self.store.get_setting("process_poll_ms", 35))))
+            interval_ms = max(50, min(150, int(self.store.get_setting("process_poll_ms", 50))))
             time.sleep(interval_ms / 1000.0)
 
     # --- Window / Chrome-Profile Blocker ---
@@ -1100,7 +1100,7 @@ class AppLockGuard:
                     self._scan_windows()
             except Exception:
                 pass
-            interval_ms = max(50, min(200, int(self.store.get_setting("poll_interval_ms", 75))))
+            interval_ms = max(80, min(250, int(self.store.get_setting("poll_interval_ms", 100))))
             time.sleep(interval_ms / 1000.0)
 
     def _hook_loop(self) -> None:

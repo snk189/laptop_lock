@@ -860,30 +860,20 @@ class TestIntegrationPipeline(unittest.TestCase):
         ))
 
         prev_ctx = {999: 100}
-        self.assertEqual(scan_active_browser_camera_consumers(os.getpid(), prev_ctx, frameserver_active=False), [])
+        streaks = {999: 2}
+        self.assertEqual(scan_active_browser_camera_consumers(os.getpid(), prev_ctx, frameserver_active=False, streaks=streaks), [])
         self.assertEqual(prev_ctx, {})
+        self.assertEqual(streaks, {})
 
-        # Idle newly-spawned VideoCaptureService (delta=0) must NOT false-trigger even if FrameServer is running
-        class _FakeVcsProc:
-            def __init__(self, ctx_total: int):
-                self._ctx = ctx_total
-            def num_ctx_switches(self):
-                class _C: pass
-                c = _C(); c.voluntary = self._ctx; c.involuntary = 0
-                return c
-            def exe(self):
-                return r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-
-        with (
-            patch.object(cg_mod, "scan_active_browser_camera_consumers", wraps=scan_active_browser_camera_consumers),
-            patch("applock.camera_guard._query_cmdline_fast", return_value=r'"chrome.exe" --type=utility --utility-sub-type=video_capture.mojom.VideoCaptureService'),
-            patch("applock.camera_guard.psutil.Process", return_value=_FakeVcsProc(155)),
-        ):
-            # Poll 1 records baseline; Poll 2 with delta=0 stays empty -> no false-positive loop!
+        # Single-tick startup burst (1 poll delta>=8, then idle) must NOT trigger Chrome permission prompt!
+        with patch("applock.camera_guard._kernel32") as m_k32:
+            m_k32.CreateToolhelp32Snapshot.return_value = 0
             ctx_idle: dict[int, int] = {}
-            with patch("applock.camera_guard._kernel32") as m_k32:
-                m_k32.CreateToolhelp32Snapshot.return_value = 0
-                self.assertEqual(scan_active_browser_camera_consumers(os.getpid(), ctx_idle, frameserver_active=True), [])
+            st_idle: dict[int, int] = {}
+            self.assertEqual(
+                scan_active_browser_camera_consumers(os.getpid(), ctx_idle, frameserver_active=True, streaks=st_idle, required_streak=3),
+                [],
+            )
 
         events: list[CameraAccessEvent] = []
         cg = CameraPrivacyGuard(

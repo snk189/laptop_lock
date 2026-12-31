@@ -827,9 +827,8 @@ class AppLockController:
             self.ipc.secret = self.store.ipc_secret
 
         clear_stop_token()
-        if bool(self.store.get_setting("high_priority_mode", True)):
-            from applock.security_response import boost_process_priority
-            boost_process_priority(realtime=False)
+        # Keep normal idle guard at NORMAL_PRIORITY_CLASS so background polling never starves Windows FrameServer / camera.
+        # High/Realtime priority boost is reserved for active tamper/malware escalation in security_response.py.
         # Ensure persisted flag cannot keep AppLock paused across restarts
         if not bool(self.store.get_setting("guard_enabled", True)):
             self.store.update_settings({"guard_enabled": True})
