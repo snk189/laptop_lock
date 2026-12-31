@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.dpapi
+*.dpapi.tmp
+*.enc
+*.enc.tmp
+*.token
+guard.port
+app_lock_ui_tmp.py

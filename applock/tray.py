@@ -1,0 +1,164 @@
+"""Pure Win32 system tray icon using pywin32 (no extra third-party tray package needed)."""
+
+from __future__ import annotations
+
+import threading
+from typing import Callable
+
+import win32api
+import win32con
+import win32gui
+
+WM_TRAY_CALLBACK = win32con.WM_USER + 20
+ID_OPEN_DASHBOARD = 1001
+ID_LOCK_ALL = 1002
+ID_TOGGLE_GUARD = 1003
+ID_EXIT = 1004
+
+
+class TrayIcon:
+    """Runs a Windows notification area icon in its own daemon message-loop thread."""
+
+    def __init__(
+        self,
+        tooltip: str,
+        on_open_dashboard: Callable[[], None],
+        on_lock_all: Callable[[], None],
+        on_toggle_guard: Callable[[], None],
+        is_guard_enabled: Callable[[], bool],
+        on_exit: Callable[[], None],
+    ):
+        self.tooltip = tooltip
+        self.on_open_dashboard = on_open_dashboard
+        self.on_lock_all = on_lock_all
+        self.on_toggle_guard = on_toggle_guard
+        self.is_guard_enabled = is_guard_enabled
+        self.on_exit = on_exit
+        self._hwnd: int = 0
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._stopped = False
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name="AppLockTray", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+
+    def stop(self) -> None:
+        self._stopped = True
+        if self._hwnd:
+            try:
+                win32gui.PostMessage(self._hwnd, win32con.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+
+    def _update_icon(self) -> None:
+        if not self._hwnd:
+            return
+        enabled = self.is_guard_enabled()
+        icon_id = win32con.IDI_SHIELD if enabled else win32con.IDI_WARNING
+        hicon = win32gui.LoadIcon(0, icon_id)
+        tip = f"{self.tooltip} ({'Active' if enabled else 'Paused'})"
+        nid = (
+            self._hwnd,
+            1,
+            win32gui.NIF_ICON | win32gui.NIF_TIP | win32gui.NIF_MESSAGE,
+            WM_TRAY_CALLBACK,
+            hicon,
+            tip[:127],
+        )
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+        except Exception:
+            pass
+
+    def refresh_status(self) -> None:
+        self._update_icon()
+
+    def _show_menu(self) -> None:
+        menu = win32gui.CreatePopupMenu()
+        enabled = self.is_guard_enabled()
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_OPEN_DASHBOARD, "Open AppLock Dashboard...")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_LOCK_ALL, "Lock All Open Sessions Now")
+        win32gui.AppendMenu(
+            menu,
+            win32con.MF_STRING,
+            ID_TOGGLE_GUARD,
+            "Pause Protection (Password)" if enabled else "Resume Protection",
+        )
+        win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_EXIT, "Exit AppLock (Password)")
+
+        pos = win32gui.GetCursorPos()
+        win32gui.SetForegroundWindow(self._hwnd)
+        win32gui.TrackPopupMenu(
+            menu,
+            win32con.TPM_LEFTALIGN | win32con.TPM_RIGHTBUTTON,
+            pos[0],
+            pos[1],
+            0,
+            self._hwnd,
+            None,
+        )
+        win32gui.PostMessage(self._hwnd, win32con.WM_NULL, 0, 0)
+        win32gui.DestroyMenu(menu)
+
+    def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_TRAY_CALLBACK:
+            if lparam == win32con.WM_LBUTTONDBLCLK or lparam == win32con.WM_LBUTTONUP:
+                threading.Thread(target=self.on_open_dashboard, daemon=True).start()
+            elif lparam == win32con.WM_RBUTTONUP:
+                self._show_menu()
+            return 0
+        elif msg == win32con.WM_COMMAND:
+            cmd = win32api.LOWORD(wparam)
+            if cmd == ID_OPEN_DASHBOARD:
+                threading.Thread(target=self.on_open_dashboard, daemon=True).start()
+            elif cmd == ID_LOCK_ALL:
+                threading.Thread(target=self.on_lock_all, daemon=True).start()
+            elif cmd == ID_TOGGLE_GUARD:
+                threading.Thread(target=self.on_toggle_guard, daemon=True).start()
+            elif cmd == ID_EXIT:
+                threading.Thread(target=self.on_exit, daemon=True).start()
+            return 0
+        elif msg == win32con.WM_CLOSE:
+            win32gui.DestroyWindow(hwnd)
+            return 0
+        elif msg == win32con.WM_DESTROY:
+            try:
+                win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 1))
+            except Exception:
+                pass
+            win32gui.PostQuitMessage(0)
+            return 0
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    def _run(self) -> None:
+        wc = win32gui.WNDCLASS()
+        wc.hInstance = win32api.GetModuleHandle(None)
+        wc.lpszClassName = "AppLockGuardTrayClass"
+        wc.lpfnWndProc = self._wnd_proc
+        try:
+            class_atom = win32gui.RegisterClass(wc)
+        except Exception:
+            class_atom = wc.lpszClassName
+
+        self._hwnd = win32gui.CreateWindow(
+            class_atom, "AppLockGuardTray", 0, 0, 0, 0, 0, 0, 0, wc.hInstance, None
+        )
+        enabled = self.is_guard_enabled()
+        hicon = win32gui.LoadIcon(0, win32con.IDI_SHIELD if enabled else win32con.IDI_WARNING)
+        nid = (
+            self._hwnd,
+            1,
+            win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
+            WM_TRAY_CALLBACK,
+            hicon,
+            f"{self.tooltip} ({'Active' if enabled else 'Paused'})"[:127],
+        )
+        win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+        self._ready.set()
+        win32gui.PumpMessages()
