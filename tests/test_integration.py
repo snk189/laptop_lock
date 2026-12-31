@@ -462,6 +462,24 @@ class TestIntegrationPipeline(unittest.TestCase):
         guard._prune_sessions()
         self.assertFalse(guard.is_session_unlocked("chrome", "Default"))
 
+    def test_10_minimize_does_not_relock_when_disabled(self) -> None:
+        """When relock_on_minimize=False (default), minimizing an unlocked window keeps it unlocked."""
+        self.store.update_settings({"relock_on_minimize": False})
+        self.store.set_chrome_lock("Default", "Personal", "PersPW#1")
+        guard = AppLockGuard(self.store, on_lock_required=lambda _r, _s: None)
+        root = tk.Tk()
+        try:
+            root.update_idletasks()
+            raw_id = int(root.winfo_id())
+            hwnd = ctypes.windll.user32.GetParent(raw_id) or raw_id
+            root.iconify()
+            root.update()
+            guard._unlocked_chrome["chrome:Default"] = {hwnd}
+            guard._prune_sessions()
+            self.assertTrue(guard.is_session_unlocked("chrome", "Default"))
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
