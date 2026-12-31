@@ -1892,7 +1892,7 @@ class DashboardWindow:
         phk_row = tk.Frame(scard, bg=SURFACE)
         phk_row.pack(fill="x", padx=16, pady=(2, 4))
         tk.Label(phk_row, text="Temp Pause Locks Shortcut:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
-        self._phk_var = tk.StringVar(value=str(self.store.get_setting("pause_hotkey", "Ctrl+Alt+P")))
+        self._phk_var = tk.StringVar(value=str(self.store.get_setting("pause_hotkey", "Ctrl+Shift+P")))
         phk_cb = ttk.Combobox(phk_row, textvariable=self._phk_var, values=list(PAUSE_HOTKEY_OPTIONS.keys()), width=14, state="readonly")
         phk_cb.pack(side="left", padx=10)
         self._phk_status = tk.Label(phk_row, text="(Stops all locks temporarily; auto-turns ON after restart)", bg=SURFACE, fg=SUCCESS, font=(FONT, 8, "bold"))

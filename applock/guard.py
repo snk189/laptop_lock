@@ -281,6 +281,7 @@ class PendingLock:
     pids: set[int] = field(default_factory=set)
     suspended_pids: set[int] = field(default_factory=set)
     was_resting: bool = False  # True if restored from Lock All (cancel re-minimizes instead of killing!)
+    window_only: bool = False  # Shared host process (WindowsTerminal/conhost): hide/WM_CLOSE HWND without killing host PID
     created_ts: float = field(default_factory=time.monotonic)
 
 
@@ -544,7 +545,11 @@ class AppLockGuard:
                     # Launcher PID only — short one-shot ticket until window appears
                     self._allow_tickets[session_id] = time.monotonic() + 8.0
             else:
-                self._unlocked_apps[session_id] = {"hwnds": hwnds, "pids": all_pids}
+                self._unlocked_apps[session_id] = {
+                    "hwnds": hwnds,
+                    "pids": all_pids,
+                    "window_only": pend.window_only,
+                }
                 self._allow_tickets.pop(session_id, None)
                 self._show_grace[session_id] = time.monotonic() + 1.0
 
@@ -579,6 +584,7 @@ class AppLockGuard:
             susp = set(pend.suspended_pids)
             rule = pend.rule
             was_resting = pend.was_resting
+            window_only = pend.window_only
             now = time.monotonic()
             if was_resting:
                 grace_until = now + 0.6
@@ -604,7 +610,7 @@ class AppLockGuard:
             self.store.log_event(reason, rule.kind, rule.display_name, "reminimized")
             return
 
-        if rule.kind == "app" and pids:
+        if rule.kind == "app" and not window_only and pids:
             for pid in pids:
                 self._kill_pid_fast(pid)
         else:
@@ -923,9 +929,35 @@ class AppLockGuard:
             rule = app_rules[norm_exe]
             session_id = f"app:{norm_exe}"
 
+        # On Windows 11, interactive cmd.exe / powershell.exe windows are hosted by WindowsTerminal.exe or conhost.exe.
+        if rule is None and app_rules and exe_base in ("windowsterminal.exe", "conhost.exe"):
+            try:
+                cls_name = win32gui.GetClassName(hwnd)
+            except Exception:
+                cls_name = ""
+            if cls_name in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"):
+                try:
+                    wtitle = (win32gui.GetWindowText(hwnd) or "").lower()
+                except Exception:
+                    wtitle = ""
+                by_base = {os.path.basename(r.exe_path or r.key).lower(): (k, r) for k, r in app_rules.items() if r.enabled}
+                cand: Optional[tuple[str, LockRule]] = None
+                if "powershell" in wtitle or "pwsh" in wtitle:
+                    cand = by_base.get("powershell.exe") or by_base.get("pwsh.exe")
+                elif "cmd.exe" in wtitle or "command prompt" in wtitle:
+                    cand = by_base.get("cmd.exe")
+                if cand is None and exe_base == "windowsterminal.exe":
+                    cand = by_base.get("windowsterminal.exe") or by_base.get("wt.exe") or by_base.get("powershell.exe") or by_base.get("cmd.exe")
+                elif cand is None and exe_base == "conhost.exe":
+                    cand = by_base.get("cmd.exe") or by_base.get("powershell.exe")
+                if cand is not None:
+                    session_id = f"app:{cand[0]}"
+                    rule = cand[1]
+
         if rule is None or not rule.enabled or session_id is None:
             return
 
+        is_shared_host = exe_base in ("windowsterminal.exe", "conhost.exe")
         trigger_prompt = False
         need_hide = False
         with self._lock:
@@ -946,7 +978,7 @@ class AppLockGuard:
                 if rule.kind == "chrome":
                     self._unlocked_chrome[session_id] = {hwnd}
                 else:
-                    self._unlocked_apps[session_id] = {"hwnds": {hwnd}, "pids": {pid}}
+                    self._unlocked_apps[session_id] = {"hwnds": {hwnd}, "pids": {pid}, "window_only": is_shared_host}
                 return
             elif ticket_exp > 0.0:
                 self._allow_tickets.pop(session_id, None)
@@ -954,13 +986,13 @@ class AppLockGuard:
             need_hide = True
             pend = self._pending.get(session_id)
             if pend is None:
-                pend = PendingLock(session_id=session_id, rule=rule)
+                pend = PendingLock(session_id=session_id, rule=rule, window_only=is_shared_host)
                 self._pending[session_id] = pend
                 trigger_prompt = True
 
             pend.hwnds.add(hwnd)
             pend.pids.add(pid)
-            if rule.kind == "app" and pid not in pend.suspended_pids:
+            if rule.kind == "app" and not is_shared_host and pid not in pend.suspended_pids:
                 if _suspend_pid(pid):
                     pend.suspended_pids.add(pid)
 
@@ -1005,7 +1037,7 @@ class AppLockGuard:
                     if win32gui.IsWindow(h) and (in_grace or win32gui.IsWindowVisible(h))
                 }
                 alive_p = {p for p in sess["pids"] if psutil.pid_exists(p)}
-                if not alive_p and not alive_h:
+                if (sess.get("window_only") and not alive_h) or (not alive_p and not alive_h):
                     self._unlocked_apps.pop(sid, None)
                     self._show_grace.pop(sid, None)
                     continue

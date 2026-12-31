@@ -77,6 +77,25 @@ def discover_system_tamper_tools() -> list[tuple[str, str]]:
             if norm not in seen:
                 seen.add(norm)
                 found.append((label, path))
+
+    # Also detect actual WindowsTerminal.exe host (which runs CMD & PowerShell windows on Win 11)
+    try:
+        import glob
+        wt_glob = os.path.join(
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            "WindowsApps",
+            "Microsoft.WindowsTerminal_*",
+            "WindowsTerminal.exe",
+        )
+        for wt_exe in sorted(glob.glob(wt_glob), reverse=True):
+            if os.path.isfile(wt_exe):
+                norm = os.path.normcase(os.path.abspath(wt_exe))
+                if norm not in seen:
+                    seen.add(norm)
+                    found.append(("Windows Terminal Host", os.path.abspath(wt_exe)))
+                break
+    except Exception:
+        pass
     return found
 
 

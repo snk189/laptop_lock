@@ -34,8 +34,8 @@ HOTKEY_OPTIONS = {
 }
 
 PAUSE_HOTKEY_OPTIONS = {
-    "Ctrl+Alt+P": (MOD_CONTROL | MOD_ALT, ord("P")),
     "Ctrl+Shift+P": (MOD_CONTROL | MOD_SHIFT, ord("P")),
+    "Ctrl+Alt+P": (MOD_CONTROL | MOD_ALT, ord("P")),
     "Alt+Shift+P": (MOD_ALT | MOD_SHIFT, ord("P")),
     "Ctrl+Alt+U": (MOD_CONTROL | MOD_ALT, ord("U")),
 }
@@ -53,7 +53,7 @@ class TrayIcon:
         is_guard_enabled: Callable[[], bool],
         on_exit: Callable[[], None],
         hotkey_name: str = "Ctrl+Alt+L",
-        pause_hotkey_name: str = "Ctrl+Alt+P",
+        pause_hotkey_name: str = "Ctrl+Shift+P",
         hide_icon: bool = False,
     ):
         self.tooltip = tooltip
@@ -63,7 +63,7 @@ class TrayIcon:
         self.is_guard_enabled = is_guard_enabled
         self.on_exit = on_exit
         self.hotkey_name = hotkey_name if hotkey_name in HOTKEY_OPTIONS else "Ctrl+Alt+L"
-        self.pause_hotkey_name = pause_hotkey_name if pause_hotkey_name in PAUSE_HOTKEY_OPTIONS else "Ctrl+Alt+P"
+        self.pause_hotkey_name = pause_hotkey_name if pause_hotkey_name in PAUSE_HOTKEY_OPTIONS else "Ctrl+Shift+P"
         self.hide_icon = bool(hide_icon)
         self.hotkey_active = False
         self.pause_hotkey_active = False
@@ -176,7 +176,7 @@ class TrayIcon:
             self.hotkey_active = bool(user32.RegisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL, mod, vk))
         except Exception:
             self.hotkey_active = False
-        pmod, pvk = PAUSE_HOTKEY_OPTIONS.get(self.pause_hotkey_name, (MOD_CONTROL | MOD_ALT, ord("P")))
+        pmod, pvk = PAUSE_HOTKEY_OPTIONS.get(self.pause_hotkey_name, (MOD_CONTROL | MOD_SHIFT, ord("P")))
         try:
             self.pause_hotkey_active = bool(user32.RegisterHotKey(self._hwnd, ID_HOTKEY_PAUSE_TOGGLE, pmod, pvk))
         except Exception:

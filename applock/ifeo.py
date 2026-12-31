@@ -107,25 +107,36 @@ def launch_bypassing_ifeo(exe_path: str, extra_args: Iterable[str] = ()) -> int:
         return p.pid
 
     kernel32 = ctypes.windll.kernel32
-    cmd = subprocess.list2cmdline([exe_path, *extra_args])
+    abs_exe = os.path.abspath(exe_path.strip().strip('"'))
+    cmd = subprocess.list2cmdline([abs_exe, *extra_args])
     si = _STARTUPINFOW()
     si.cb = ctypes.sizeof(si)
     pi = _PROCESS_INFORMATION()
 
     ok = kernel32.CreateProcessW(
-        exe_path,
+        abs_exe,
         cmd,
         None,
         None,
         False,
         DEBUG_ONLY_THIS_PROCESS,
         None,
-        str(Path(exe_path).parent),
+        str(Path(abs_exe).parent),
         ctypes.byref(si),
         ctypes.byref(pi),
     )
     if not ok:
-        raise OSError(f"CreateProcessW failed with error {ctypes.get_last_error()}")
+        err = int(kernel32.GetLastError())
+        if err == 740:  # ERROR_ELEVATION_REQUIRED (e.g. regedit.exe, Taskmgr.exe, msconfig.exe)
+            app_entry = Path(__file__).resolve().parent.parent / "app_lock.py"
+            params = subprocess.list2cmdline([str(app_entry), "--ifeo-elevated-exec", abs_exe, *extra_args])
+            res = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", _pythonw_exe(), params, str(Path(abs_exe).parent), 1
+            )
+            if int(res) <= 32:
+                raise OSError(f"Elevated launch cancelled or failed (error {res})")
+            return 0
+        raise OSError(f"CreateProcessW failed with error {err}")
 
     pid = int(pi.dwProcessId)
     try:

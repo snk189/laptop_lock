@@ -245,6 +245,7 @@ class AppLockController:
         self._prompt_queue: deque[tuple[LockRule, str]] = deque()
         self._queued_sids: set[str] = set()
         self._active_prompt_sid: Optional[str] = None
+        self._active_prompt_dlg = None
         self._dashboard: Optional[DashboardWindow] = None
         self._intruder_dlg = None
         self._master_prompt_open = False
@@ -265,7 +266,7 @@ class AppLockController:
             is_guard_enabled=lambda: self.guard.is_enabled,
             on_exit=lambda: self._ui_queue.put(("request_exit",)),
             hotkey_name=str(self.store.get_setting("lock_all_hotkey", "Ctrl+Alt+L")),
-            pause_hotkey_name=str(self.store.get_setting("pause_hotkey", "Ctrl+Alt+P")),
+            pause_hotkey_name=str(self.store.get_setting("pause_hotkey", "Ctrl+Shift+P")),
             hide_icon=bool(self.store.get_setting("hide_tray_icon", False)),
         )
         self._watchdog_proc: Optional[subprocess.Popen] = None
@@ -405,16 +406,36 @@ class AppLockController:
 
     def _set_guard_enabled(self, enabled: bool) -> None:
         self.guard.set_enabled(enabled)
+        if not enabled:
+            self._prompt_queue.clear()
+            self._queued_sids.clear()
+            if self._active_prompt_dlg is not None:
+                try:
+                    self._active_prompt_dlg._finish("paused_temp")
+                except Exception:
+                    pass
+                self._active_prompt_dlg = None
         self.tray.refresh_status()
         if self._dashboard and self._dashboard.win.winfo_exists():
             self._dashboard.refresh_all()
 
     def _toggle_guard_from_tray(self) -> None:
         if self.guard.is_enabled:
+            active_dlg = self._active_prompt_dlg
+            if active_dlg is not None:
+                try:
+                    active_dlg._stop_camera()
+                except Exception:
+                    pass
             if not self._require_master_auth("temporarily pause all AppLock locks (auto-resumes on restart)"):
+                if active_dlg is not None and not getattr(active_dlg, "_closed", True):
+                    try:
+                        active_dlg._start_camera()
+                    except Exception:
+                        pass
                 return
             self._set_guard_enabled(False)
-            phk = str(self.store.get_setting("pause_hotkey", "Ctrl+Alt+P"))
+            phk = str(self.store.get_setting("pause_hotkey", "Ctrl+Shift+P"))
             self.tray.show_notification(
                 "AppLock Paused Temporarily",
                 f"All locks stopped for this session. Press {phk} to resume, or restart Windows/AppLock to auto-enable.",
@@ -517,6 +538,7 @@ class AppLockController:
 
         def _done(method: Optional[str]) -> None:
             self._active_prompt_sid = None
+            self._active_prompt_dlg = None
             if method:
                 self.guard.resolve_unlock(session_id, method)
                 self.root.after(220, self._maybe_notify_intruders)
@@ -527,7 +549,7 @@ class AppLockController:
             self.root.after(60, self._show_next_prompt)
 
         from applock.ui import LockPromptDialog
-        LockPromptDialog(
+        self._active_prompt_dlg = LockPromptDialog(
             parent=self.root,
             store=self.store,
             title_label=title,
@@ -792,12 +814,17 @@ def main() -> int:
     parser.add_argument("--launch-chrome-picker", action="store_true", help="Profile picker + lock gate before Chrome starts")
     parser.add_argument("--launch-app", metavar="EXE_PATH", help="Pre-launch lock gate for a Windows app")
     parser.add_argument("--ifeo-gate", nargs=argparse.REMAINDER, help="Windows IFEO kernel pre-execution gate")
+    parser.add_argument("--ifeo-elevated-exec", nargs=argparse.REMAINDER, help="Internal UAC-elevated IFEO bypass exec")
     args = parser.parse_args()
 
     store = ConfigStore()
 
     if args.watchdog:
         return _run_watchdog(store, args.watchdog)
+    if args.ifeo_elevated_exec:
+        from applock.ifeo import launch_bypassing_ifeo
+        launch_bypassing_ifeo(args.ifeo_elevated_exec[0], args.ifeo_elevated_exec[1:])
+        return 0
     if args.lock_all:
         send_ipc_command(store.ipc_secret, {"cmd": "lock_all"})
         return 0
