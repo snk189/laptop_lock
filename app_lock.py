@@ -265,7 +265,9 @@ class AppLockController:
             is_guard_enabled=lambda: self.guard.is_enabled,
             on_exit=lambda: self._ui_queue.put(("request_exit",)),
             hotkey_name=str(self.store.get_setting("lock_all_hotkey", "Ctrl+Alt+L")),
+            hide_icon=bool(self.store.get_setting("hide_tray_icon", False)),
         )
+        self._watchdog_proc: Optional[subprocess.Popen] = None
 
     def _on_lock_required(self, rule: LockRule, session_id: str) -> None:
         self._ui_queue.put(("lock_prompt", rule, session_id))
@@ -354,11 +356,29 @@ class AppLockController:
             on_lock_all=self._lock_all_now,
             on_exit_app=self._request_exit,
             on_hotkey_change=self._update_hotkey,
+            on_stealth_change=self._update_stealth,
+            on_watchdog_change=self._update_watchdog,
         )
 
     def _update_hotkey(self, hk: str) -> bool:
         self.tray.set_hotkey(hk)
         return True
+
+    def _update_stealth(self, hide: bool) -> None:
+        self.tray.set_hide_icon(hide)
+
+    def _update_watchdog(self, enabled: bool) -> None:
+        if enabled:
+            self._ensure_watchdog_running()
+        else:
+            from applock.protection import write_authorized_stop_token
+            write_authorized_stop_token(self.store.ipc_secret)
+            if self._watchdog_proc and self._watchdog_proc.poll() is None:
+                try:
+                    self._watchdog_proc.terminate()
+                except Exception:
+                    pass
+                self._watchdog_proc = None
 
     def _set_guard_enabled(self, enabled: bool) -> None:
         self.guard.set_enabled(enabled)
@@ -385,6 +405,13 @@ class AppLockController:
         if not self._require_master_auth("exit AppLock Guard"):
             return
         self._exiting = True
+        from applock.protection import write_authorized_stop_token
+        write_authorized_stop_token(self.store.ipc_secret)
+        if self._watchdog_proc and self._watchdog_proc.poll() is None:
+            try:
+                self._watchdog_proc.terminate()
+            except Exception:
+                pass
         self.guard.stop()
         self.ipc.stop()
         self.tray.stop()
@@ -546,8 +573,30 @@ class AppLockController:
             pass
         self.root.after(35, self._process_queue)
 
+    def _ensure_watchdog_running(self) -> None:
+        if self._exiting or not bool(self.store.get_setting("watchdog_enabled", True)):
+            return
+        if self._watchdog_proc is not None and self._watchdog_proc.poll() is None:
+            return
+        try:
+            self._watchdog_proc = subprocess.Popen(
+                [_pythonw_exe(), str(APP_ENTRY), "--watchdog", str(os.getpid())],
+                cwd=str(APP_ENTRY.parent),
+                close_fds=True,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+        except Exception:
+            pass
+
+    def _watchdog_monitor_loop(self) -> None:
+        while not self._exiting:
+            if bool(self.store.get_setting("watchdog_enabled", True)):
+                self._ensure_watchdog_running()
+            time.sleep(1.2)
+
     def run(self) -> int:
         from applock.face_auth import get_face_engine, models_available
+        from applock.protection import clear_stop_token
         from applock.ui import FirstRunWizard
         if not self.store.is_initialized:
             wiz = FirstRunWizard(self.root, self.store)
@@ -556,9 +605,16 @@ class AppLockController:
                 return 0
             self.ipc.secret = self.store.ipc_secret
 
+        clear_stop_token()
         self.ipc.start()
         self.guard.start()
         self.tray.start()
+
+        threading.Thread(
+            target=self._watchdog_monitor_loop,
+            name="AppLockWatchdogMgr",
+            daemon=True,
+        ).start()
 
         # Pre-warm ONNX face engine in background so lock prompts open camera instantaneously
         threading.Thread(
@@ -591,9 +647,36 @@ def _acquire_single_instance_mutex() -> bool:
     return last_err != ERROR_ALREADY_EXISTS
 
 
+def _run_watchdog(store: ConfigStore, target_pid: int) -> int:
+    """Monitors the main AppLock daemon; respawns it automatically unless authorized exit occurred."""
+    import psutil
+    from applock.protection import has_valid_stop_token
+
+    pid = target_pid
+    while True:
+        time.sleep(0.75)
+        store.reload()
+        if has_valid_stop_token(store.ipc_secret) or not bool(store.get_setting("watchdog_enabled", True)):
+            return 0
+        if not psutil.pid_exists(pid):
+            # Unauthorized termination -> immediately respawn daemon!
+            try:
+                p = subprocess.Popen(
+                    [_pythonw_exe(), str(APP_ENTRY), "--daemon"],
+                    cwd=str(APP_ENTRY.parent),
+                    close_fds=True,
+                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                )
+                pid = p.pid
+                time.sleep(1.5)
+            except Exception:
+                time.sleep(1.5)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AppLock Guard for Windows Apps & Chrome Profiles")
     parser.add_argument("--daemon", action="store_true", help="Run silently in system tray")
+    parser.add_argument("--watchdog", type=int, metavar="PID", help="Authorized-exit watchdog for daemon")
     parser.add_argument("--lock-all", action="store_true", help="Lock and minimize all currently open locked sessions")
     parser.add_argument("--launch-chrome", metavar="PROFILE_DIR", help="Pre-launch lock gate for a Chrome profile")
     parser.add_argument("--launch-chrome-picker", action="store_true", help="Profile picker + lock gate before Chrome starts")
@@ -603,6 +686,8 @@ def main() -> int:
 
     store = ConfigStore()
 
+    if args.watchdog:
+        return _run_watchdog(store, args.watchdog)
     if args.lock_all:
         send_ipc_command(store.ipc_secret, {"cmd": "lock_all"})
         return 0

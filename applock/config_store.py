@@ -59,6 +59,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "lock_all_hotkey": "Ctrl+Alt+L",
         "intruder_capture_enabled": True,
         "intruder_delay_seconds": 5.0,
+        "hide_tray_icon": False,
+        "watchdog_enabled": True,
     },
     # Encoded SFace 128-d L2-normalized embeddings (no raw photos stored)
     "face_embeddings": [],

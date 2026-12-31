@@ -16,11 +16,14 @@ ID_LOCK_ALL = 1002
 ID_TOGGLE_GUARD = 1003
 ID_EXIT = 1004
 ID_HOTKEY_LOCK_ALL = 1
+ID_HOTKEY_DASHBOARD = 2
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 WM_REBIND_HOTKEY = win32con.WM_USER + 21
+WM_TOGGLE_TRAY_ICON = win32con.WM_USER + 22
+IDI_SHIELD = getattr(win32con, "IDI_SHIELD", 32518)
 
 HOTKEY_OPTIONS = {
     "Ctrl+Alt+L": (MOD_CONTROL | MOD_ALT, ord("L")),
@@ -42,6 +45,7 @@ class TrayIcon:
         is_guard_enabled: Callable[[], bool],
         on_exit: Callable[[], None],
         hotkey_name: str = "Ctrl+Alt+L",
+        hide_icon: bool = False,
     ):
         self.tooltip = tooltip
         self.on_open_dashboard = on_open_dashboard
@@ -50,6 +54,7 @@ class TrayIcon:
         self.is_guard_enabled = is_guard_enabled
         self.on_exit = on_exit
         self.hotkey_name = hotkey_name if hotkey_name in HOTKEY_OPTIONS else "Ctrl+Alt+L"
+        self.hide_icon = bool(hide_icon)
         self.hotkey_active = False
         self._hwnd: int = 0
         self._thread: threading.Thread | None = None
@@ -73,11 +78,14 @@ class TrayIcon:
                 pass
 
     def _update_icon(self) -> None:
-        if not self._hwnd:
+        if not self._hwnd or self.hide_icon:
             return
         enabled = self.is_guard_enabled()
-        icon_id = win32con.IDI_SHIELD if enabled else win32con.IDI_WARNING
-        hicon = win32gui.LoadIcon(0, icon_id)
+        icon_id = IDI_SHIELD if enabled else win32con.IDI_WARNING
+        try:
+            hicon = win32gui.LoadIcon(0, icon_id)
+        except Exception:
+            hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
         tip = f"{self.tooltip} ({'Active' if enabled else 'Paused'})"
         nid = (
             self._hwnd,
@@ -91,6 +99,14 @@ class TrayIcon:
             win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
         except Exception:
             pass
+
+    def set_hide_icon(self, hide: bool) -> None:
+        self.hide_icon = bool(hide)
+        if self._hwnd:
+            try:
+                win32gui.PostMessage(self._hwnd, WM_TOGGLE_TRAY_ICON, 0, 0)
+            except Exception:
+                pass
 
     def refresh_status(self) -> None:
         self._update_icon()
@@ -139,6 +155,11 @@ class TrayIcon:
             self.hotkey_active = bool(user32.RegisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL, mod, vk))
         except Exception:
             self.hotkey_active = False
+        try:
+            # Global Ctrl+Alt+D opens Dashboard (even when tray icon is hidden in Stealth Mode!)
+            user32.RegisterHotKey(self._hwnd, ID_HOTKEY_DASHBOARD, MOD_CONTROL | MOD_ALT, ord("D"))
+        except Exception:
+            pass
 
     def _show_menu(self) -> None:
         menu = win32gui.CreatePopupMenu()
@@ -189,9 +210,20 @@ class TrayIcon:
         elif msg == WM_REBIND_HOTKEY:
             self._register_hotkey()
             return 0
+        elif msg == WM_TOGGLE_TRAY_ICON:
+            if self.hide_icon:
+                try:
+                    win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 1))
+                except Exception:
+                    pass
+            else:
+                self._add_tray_icon()
+            return 0
         elif msg == win32con.WM_HOTKEY:
             if wparam == ID_HOTKEY_LOCK_ALL:
                 threading.Thread(target=self.on_lock_all, daemon=True).start()
+            elif wparam == ID_HOTKEY_DASHBOARD:
+                threading.Thread(target=self.on_open_dashboard, daemon=True).start()
             return 0
         elif msg == win32con.WM_CLOSE:
             win32gui.DestroyWindow(hwnd)
@@ -199,6 +231,7 @@ class TrayIcon:
         elif msg == win32con.WM_DESTROY:
             try:
                 ctypes.windll.user32.UnregisterHotKey(hwnd, ID_HOTKEY_LOCK_ALL)
+                ctypes.windll.user32.UnregisterHotKey(hwnd, ID_HOTKEY_DASHBOARD)
             except Exception:
                 pass
             try:
@@ -208,6 +241,27 @@ class TrayIcon:
             win32gui.PostQuitMessage(0)
             return 0
         return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    def _add_tray_icon(self) -> None:
+        if not self._hwnd:
+            return
+        enabled = self.is_guard_enabled()
+        try:
+            hicon = win32gui.LoadIcon(0, IDI_SHIELD if enabled else win32con.IDI_WARNING)
+        except Exception:
+            hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+        nid = (
+            self._hwnd,
+            1,
+            win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
+            WM_TRAY_CALLBACK,
+            hicon,
+            f"{self.tooltip} ({'Active' if enabled else 'Paused'})"[:127],
+        )
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+        except Exception:
+            pass
 
     def _run(self) -> None:
         wc = win32gui.WNDCLASS()
@@ -222,17 +276,8 @@ class TrayIcon:
         self._hwnd = win32gui.CreateWindow(
             class_atom, "AppLockGuardTray", 0, 0, 0, 0, 0, 0, 0, wc.hInstance, None
         )
-        enabled = self.is_guard_enabled()
-        hicon = win32gui.LoadIcon(0, win32con.IDI_SHIELD if enabled else win32con.IDI_WARNING)
-        nid = (
-            self._hwnd,
-            1,
-            win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
-            WM_TRAY_CALLBACK,
-            hicon,
-            f"{self.tooltip} ({'Active' if enabled else 'Paused'})"[:127],
-        )
-        win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+        if not self.hide_icon:
+            self._add_tray_icon()
         self._register_hotkey()
         self._ready.set()
         win32gui.PumpMessages()

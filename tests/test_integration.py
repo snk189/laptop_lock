@@ -550,6 +550,41 @@ class TestIntegrationPipeline(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_13_watchdog_hmac_stop_token_and_stealth_tray(self) -> None:
+        """Verify HMAC-signed stop token authorization and Stealth Tray startup/shutdown."""
+        import applock.protection as prot
+        from applock.tray import TrayIcon
+
+        orig_tok = prot.STOP_TOKEN_FILE
+        prot.STOP_TOKEN_FILE = self.td / "stop.token"
+        try:
+            self.assertFalse(prot.has_valid_stop_token(self.store.ipc_secret))
+            prot.write_authorized_stop_token(self.store.ipc_secret)
+            self.assertTrue(prot.has_valid_stop_token(self.store.ipc_secret))
+            self.assertFalse(prot.has_valid_stop_token("wrong-secret"))
+            prot.clear_stop_token()
+            self.assertFalse(prot.has_valid_stop_token(self.store.ipc_secret))
+        finally:
+            prot.STOP_TOKEN_FILE = orig_tok
+
+        # Both visible tray (hide_icon=False) and Stealth tray (hide_icon=True) must start & stop without error
+        for hide in (False, True):
+            tray = TrayIcon(
+                tooltip="TestLock",
+                on_open_dashboard=lambda: None,
+                on_lock_all=lambda: None,
+                on_toggle_guard=lambda: None,
+                is_guard_enabled=lambda: True,
+                on_exit=lambda: None,
+                hide_icon=hide,
+            )
+            tray.start()
+            try:
+                self.assertEqual(tray.hide_icon, hide)
+                self.assertTrue(tray._ready.is_set())
+            finally:
+                tray.stop()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

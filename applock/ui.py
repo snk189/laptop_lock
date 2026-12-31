@@ -44,6 +44,11 @@ from .ifeo import (
     is_ifeo_enabled_for_exe,
     list_active_ifeo_hooks,
 )
+from .protection import (
+    install_elevated_task,
+    is_elevated_task_installed,
+    uninstall_elevated_task,
+)
 from .shortcuts import (
     create_all_locked_chrome_shortcuts,
     create_app_gate_shortcut,
@@ -1655,6 +1660,8 @@ class DashboardWindow:
         on_lock_all: Callable[[], None],
         on_exit_app: Callable[[], None],
         on_hotkey_change: Optional[Callable[[str], bool]] = None,
+        on_stealth_change: Optional[Callable[[bool], None]] = None,
+        on_watchdog_change: Optional[Callable[[bool], None]] = None,
     ):
         self.parent = parent
         self.store = store
@@ -1665,6 +1672,8 @@ class DashboardWindow:
         self.on_lock_all = on_lock_all
         self.on_exit_app = on_exit_app
         self.on_hotkey_change = on_hotkey_change
+        self.on_stealth_change = on_stealth_change
+        self.on_watchdog_change = on_watchdog_change
 
         self._profiles: list[ChromeProfileInfo] = []
 
@@ -1873,12 +1882,40 @@ class DashboardWindow:
         self._hk_status.pack(side="left")
         hk_cb.bind("<<ComboboxSelected>>", lambda _e: self._change_hotkey())
 
-        self._strict_bg_var = tk.BooleanVar(value=bool(self.store.get_setting("strict_background_guard", False)))
+        self._strict_bg_var = tk.BooleanVar(value=bool(self.store.get_setting("strict_background_guard", True)))
         tk.Checkbutton(
             scard,
             text="Strict Mode: Also block direct opens & internal Chrome switches (OFF = shortcuts & Lock All only)",
             variable=self._strict_bg_var,
             command=lambda: self.store.update_settings({"strict_background_guard": bool(self._strict_bg_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
+        self._stealth_var = tk.BooleanVar(value=bool(self.store.get_setting("hide_tray_icon", False)))
+        tk.Checkbutton(
+            scard,
+            text="Stealth Mode: Hide system tray icon (press Ctrl+Alt+D anytime to open Dashboard)",
+            variable=self._stealth_var,
+            command=self._toggle_stealth,
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
+        self._watchdog_var = tk.BooleanVar(value=bool(self.store.get_setting("watchdog_enabled", True)))
+        tk.Checkbutton(
+            scard,
+            text="Auto-Respawn Watchdog (restarts background guard if terminated without password)",
+            variable=self._watchdog_var,
+            command=self._toggle_watchdog,
             bg=SURFACE,
             fg=TEXT,
             selectcolor=SURFACE_ALT,
@@ -1953,18 +1990,25 @@ class DashboardWindow:
         _btn(brow, "Restore Wrapped Shortcuts", self._restore_shortcuts, bg=SURFACE_ALT, hover="#283548").pack(side="left")
 
         brow2 = tk.Frame(scard, bg=SURFACE)
-        brow2.pack(fill="x", padx=16, pady=(0, 12))
+        brow2.pack(fill="x", padx=16, pady=(0, 8))
         _btn(brow2, "Enable OS Kernel Pre-Launch Lock (IFEO - Admin)", self._enable_ifeo_all, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 6))
         _btn(brow2, "Remove OS Kernel Hooks", self._disable_ifeo_all, bg=DANGER, hover="#dc2626").pack(side="left", padx=(0, 6))
         _btn(brow2, "Create Desktop Shortcuts", self._create_desktop_controls, bg=SURFACE_ALT, hover="#283548").pack(side="left")
 
+        brow3 = tk.Frame(scard, bg=SURFACE)
+        brow3.pack(fill="x", padx=16, pady=(0, 12))
+        self._admin_task_btn = _btn(brow3, "Install Admin Background Task (Anti-Kill)", self._toggle_admin_task, bg=SURFACE_ALT, hover="#283548")
+        self._admin_task_btn.pack(side="left", padx=(0, 6))
+        _btn(brow3, "Lock Task Manager (taskmgr.exe)", self._lock_taskmgr, bg=SURFACE_ALT, hover="#283548").pack(side="left")
+
         ncard = tk.Frame(container, bg="#172033", highlightthickness=1, highlightbackground=BORDER)
-        ncard.pack(fill="x")
+        ncard.pack(fill="x", padx=(0, 6), pady=(0, 8))
         tk.Label(
             ncard,
             text=(
-                "Encryption: Passwords & security answers are hashed with Argon2id. Config, face vectors, and activity logs "
-                "are encrypted with AES-256-GCM using a DPAPI-protected 256-bit key bound to your Windows account."
+                "Encryption & Protection: Passwords & security answers are Argon2id-hashed; config, face vectors, activity log, "
+                "and intruder snapshots are AES-256-GCM encrypted with a DPAPI key. Windows 11 blocks unsigned kernel drivers (DSE), "
+                "so use Admin Background Task + Stealth Tray + Watchdog + Lock Task Manager to prevent non-password termination."
             ),
             bg="#172033",
             fg=TEXT_MUTED,
@@ -2061,6 +2105,12 @@ class DashboardWindow:
             self._sec_q_lbl.config(text=f"Security Question: {self.store.get_security_question()}", fg=SUCCESS)
         else:
             self._sec_q_lbl.config(text="Security Question: Not configured yet (recommended for password recovery)", fg=WARNING)
+        if hasattr(self, "_admin_task_btn"):
+            installed = is_elevated_task_installed()
+            self._admin_task_btn.config(
+                text="Uninstall Admin Background Task" if installed else "Install Admin Background Task (Anti-Kill)",
+                bg=SUCCESS if installed else SURFACE_ALT,
+            )
 
     def _refresh_log(self) -> None:
         if hasattr(self, "_intruder_tab_btn"):
@@ -2316,9 +2366,51 @@ class DashboardWindow:
         dash_lnk, lock_lnk = create_control_shortcuts(self.app_entry)
         messagebox.showinfo(
             "Desktop Shortcuts Created",
-            f"Created:\n• {dash_lnk}\n• {lock_lnk}\n\nGlobal Hotkey: Ctrl+Alt+L also triggers Lock All Open Now.",
+            f"Created:\n• {dash_lnk}\n• {lock_lnk}\n\nGlobal Hotkey: Ctrl+Alt+L also triggers Lock All Open Now.\nCtrl+Alt+D opens Dashboard.",
             parent=self.win,
         )
+
+    def _toggle_stealth(self) -> None:
+        val = bool(self._stealth_var.get())
+        self.store.update_settings({"hide_tray_icon": val})
+        if self.on_stealth_change:
+            self.on_stealth_change(val)
+        if val:
+            messagebox.showinfo(
+                "Stealth Mode Enabled",
+                "Tray icon is now hidden.\nPress Ctrl+Alt+D (or open AppLock Guard shortcut) anytime to open Dashboard.",
+                parent=self.win,
+            )
+
+    def _toggle_watchdog(self) -> None:
+        val = bool(self._watchdog_var.get())
+        self.store.update_settings({"watchdog_enabled": val})
+        if self.on_watchdog_change:
+            self.on_watchdog_change(val)
+
+    def _toggle_admin_task(self) -> None:
+        if is_elevated_task_installed():
+            ok = uninstall_elevated_task()
+            if ok:
+                messagebox.showinfo("Admin Task Removed", "Removed the elevated AppLock Guard Scheduled Task.", parent=self.win)
+        else:
+            ok = install_elevated_task(self.app_entry)
+            if ok:
+                messagebox.showinfo(
+                    "Admin Task Installed",
+                    "AppLock Guard will now start elevated at Windows logon.\nStandard Task Manager users cannot terminate an elevated guard.",
+                    parent=self.win,
+                )
+            else:
+                messagebox.showwarning("Cancelled", "Administrator UAC permission was cancelled or failed.", parent=self.win)
+        self._refresh_face_info()
+
+    def _lock_taskmgr(self) -> None:
+        tm = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Taskmgr.exe")
+        if not os.path.isfile(tm):
+            messagebox.showerror("Not Found", f"Could not find {tm}", parent=self.win)
+            return
+        self._lock_exe("Task Manager", tm)
 
     def _enable_ifeo_all(self) -> None:
         exes = [
