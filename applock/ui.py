@@ -63,7 +63,7 @@ from .shortcuts import (
     restore_all_patched_shortcuts,
 )
 from .startup import is_autostart_enabled, set_autostart_enabled
-from .tray import HOTKEY_OPTIONS
+from .tray import HOTKEY_OPTIONS, PAUSE_HOTKEY_OPTIONS
 
 # ---------------------------------------------------------------------------
 # Color Palette
@@ -1663,6 +1663,7 @@ class DashboardWindow:
         on_lock_all: Callable[[], None],
         on_exit_app: Callable[[], None],
         on_hotkey_change: Optional[Callable[[str], bool]] = None,
+        on_pause_hotkey_change: Optional[Callable[[str], bool]] = None,
         on_stealth_change: Optional[Callable[[bool], None]] = None,
         on_watchdog_change: Optional[Callable[[bool], None]] = None,
         on_runtime_deployed: Optional[Callable[[Path], None]] = None,
@@ -1676,6 +1677,7 @@ class DashboardWindow:
         self.on_lock_all = on_lock_all
         self.on_exit_app = on_exit_app
         self.on_hotkey_change = on_hotkey_change
+        self.on_pause_hotkey_change = on_pause_hotkey_change
         self.on_stealth_change = on_stealth_change
         self.on_watchdog_change = on_watchdog_change
         self.on_runtime_deployed = on_runtime_deployed
@@ -1887,6 +1889,16 @@ class DashboardWindow:
         self._hk_status.pack(side="left")
         hk_cb.bind("<<ComboboxSelected>>", lambda _e: self._change_hotkey())
 
+        phk_row = tk.Frame(scard, bg=SURFACE)
+        phk_row.pack(fill="x", padx=16, pady=(2, 4))
+        tk.Label(phk_row, text="Temp Pause Locks Shortcut:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
+        self._phk_var = tk.StringVar(value=str(self.store.get_setting("pause_hotkey", "Ctrl+Alt+P")))
+        phk_cb = ttk.Combobox(phk_row, textvariable=self._phk_var, values=list(PAUSE_HOTKEY_OPTIONS.keys()), width=14, state="readonly")
+        phk_cb.pack(side="left", padx=10)
+        self._phk_status = tk.Label(phk_row, text="(Stops all locks temporarily; auto-turns ON after restart)", bg=SURFACE, fg=SUCCESS, font=(FONT, 8, "bold"))
+        self._phk_status.pack(side="left")
+        phk_cb.bind("<<ComboboxSelected>>", lambda _e: self._change_pause_hotkey())
+
         self._strict_bg_var = tk.BooleanVar(value=bool(self.store.get_setting("strict_background_guard", True)))
         tk.Checkbutton(
             scard,
@@ -2055,7 +2067,7 @@ class DashboardWindow:
     # --- Refresh & Actions ---
     def refresh_all(self) -> None:
         enabled = self.guard_is_enabled()
-        self._status_pill.config(text="ACTIVE" if enabled else "PAUSED", bg=SUCCESS if enabled else WARNING, fg=TEXT if enabled else "#0b1120")
+        self._status_pill.config(text="ACTIVE" if enabled else "PAUSED (TEMP)", bg=SUCCESS if enabled else WARNING, fg=TEXT if enabled else "#0b1120")
         self._toggle_btn.config(text="Pause" if enabled else "Resume")
         self._refresh_chrome()
         self._refresh_apps()
@@ -2376,6 +2388,16 @@ class DashboardWindow:
             ok = self.on_hotkey_change(hk)
             self._hk_status.config(
                 text="(Active globally)" if ok else "(Conflict — try another)",
+                fg=SUCCESS if ok else WARNING,
+            )
+
+    def _change_pause_hotkey(self) -> None:
+        hk = self._phk_var.get()
+        self.store.update_settings({"pause_hotkey": hk})
+        if self.on_pause_hotkey_change:
+            ok = self.on_pause_hotkey_change(hk)
+            self._phk_status.config(
+                text="(Active globally; auto-turns ON after restart)" if ok else "(Conflict — try another)",
                 fg=SUCCESS if ok else WARNING,
             )
 

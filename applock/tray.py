@@ -17,6 +17,7 @@ ID_TOGGLE_GUARD = 1003
 ID_EXIT = 1004
 ID_HOTKEY_LOCK_ALL = 1
 ID_HOTKEY_DASHBOARD = 2
+ID_HOTKEY_PAUSE_TOGGLE = 3
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
@@ -32,6 +33,13 @@ HOTKEY_OPTIONS = {
     "Alt+Shift+L": (MOD_ALT | MOD_SHIFT, ord("L")),
 }
 
+PAUSE_HOTKEY_OPTIONS = {
+    "Ctrl+Alt+P": (MOD_CONTROL | MOD_ALT, ord("P")),
+    "Ctrl+Shift+P": (MOD_CONTROL | MOD_SHIFT, ord("P")),
+    "Alt+Shift+P": (MOD_ALT | MOD_SHIFT, ord("P")),
+    "Ctrl+Alt+U": (MOD_CONTROL | MOD_ALT, ord("U")),
+}
+
 
 class TrayIcon:
     """Runs a Windows notification area icon + global Lock All hotkey in its own daemon thread."""
@@ -45,6 +53,7 @@ class TrayIcon:
         is_guard_enabled: Callable[[], bool],
         on_exit: Callable[[], None],
         hotkey_name: str = "Ctrl+Alt+L",
+        pause_hotkey_name: str = "Ctrl+Alt+P",
         hide_icon: bool = False,
     ):
         self.tooltip = tooltip
@@ -54,8 +63,10 @@ class TrayIcon:
         self.is_guard_enabled = is_guard_enabled
         self.on_exit = on_exit
         self.hotkey_name = hotkey_name if hotkey_name in HOTKEY_OPTIONS else "Ctrl+Alt+L"
+        self.pause_hotkey_name = pause_hotkey_name if pause_hotkey_name in PAUSE_HOTKEY_OPTIONS else "Ctrl+Alt+P"
         self.hide_icon = bool(hide_icon)
         self.hotkey_active = False
+        self.pause_hotkey_active = False
         self._hwnd: int = 0
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -142,19 +153,34 @@ class TrayIcon:
                 except Exception:
                     pass
 
+    def set_pause_hotkey(self, hotkey_name: str) -> None:
+        if hotkey_name in PAUSE_HOTKEY_OPTIONS:
+            self.pause_hotkey_name = hotkey_name
+            if self._hwnd:
+                try:
+                    win32gui.PostMessage(self._hwnd, WM_REBIND_HOTKEY, 0, 0)
+                except Exception:
+                    pass
+
     def _register_hotkey(self) -> None:
         if not self._hwnd:
             return
         user32 = ctypes.windll.user32
-        try:
-            user32.UnregisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL)
-        except Exception:
-            pass
+        for hk_id in (ID_HOTKEY_LOCK_ALL, ID_HOTKEY_PAUSE_TOGGLE):
+            try:
+                user32.UnregisterHotKey(self._hwnd, hk_id)
+            except Exception:
+                pass
         mod, vk = HOTKEY_OPTIONS.get(self.hotkey_name, (MOD_CONTROL | MOD_ALT, ord("L")))
         try:
             self.hotkey_active = bool(user32.RegisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL, mod, vk))
         except Exception:
             self.hotkey_active = False
+        pmod, pvk = PAUSE_HOTKEY_OPTIONS.get(self.pause_hotkey_name, (MOD_CONTROL | MOD_ALT, ord("P")))
+        try:
+            self.pause_hotkey_active = bool(user32.RegisterHotKey(self._hwnd, ID_HOTKEY_PAUSE_TOGGLE, pmod, pvk))
+        except Exception:
+            self.pause_hotkey_active = False
         try:
             # Global Ctrl+Alt+D opens Dashboard (even when tray icon is hidden in Stealth Mode!)
             user32.RegisterHotKey(self._hwnd, ID_HOTKEY_DASHBOARD, MOD_CONTROL | MOD_ALT, ord("D"))
@@ -170,7 +196,7 @@ class TrayIcon:
             menu,
             win32con.MF_STRING,
             ID_TOGGLE_GUARD,
-            "Pause Protection (Password)" if enabled else "Resume Protection",
+            f"Pause Temporarily  ({self.pause_hotkey_name})" if enabled else f"Resume Protection  ({self.pause_hotkey_name})",
         )
         win32gui.AppendMenu(menu, win32con.MF_SEPARATOR, 0, "")
         win32gui.AppendMenu(menu, win32con.MF_STRING, ID_EXIT, "Exit AppLock (Password)")
@@ -224,6 +250,8 @@ class TrayIcon:
                 threading.Thread(target=self.on_lock_all, daemon=True).start()
             elif wparam == ID_HOTKEY_DASHBOARD:
                 threading.Thread(target=self.on_open_dashboard, daemon=True).start()
+            elif wparam == ID_HOTKEY_PAUSE_TOGGLE:
+                threading.Thread(target=self.on_toggle_guard, daemon=True).start()
             return 0
         elif msg == win32con.WM_CLOSE:
             win32gui.DestroyWindow(hwnd)
@@ -232,6 +260,7 @@ class TrayIcon:
             try:
                 ctypes.windll.user32.UnregisterHotKey(hwnd, ID_HOTKEY_LOCK_ALL)
                 ctypes.windll.user32.UnregisterHotKey(hwnd, ID_HOTKEY_DASHBOARD)
+                ctypes.windll.user32.UnregisterHotKey(hwnd, ID_HOTKEY_PAUSE_TOGGLE)
             except Exception:
                 pass
             try:

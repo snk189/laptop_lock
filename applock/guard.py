@@ -284,7 +284,8 @@ class AppLockGuard:
         self._own_pid = os.getpid()
         self._lock = threading.RLock()
         self._running = False
-        self._enabled = bool(store.get_setting("guard_enabled", True))
+        # Always start active after every restart / reboot; temporary pause is session-only.
+        self._enabled = True
 
         self._poll_thread: Optional[threading.Thread] = None
         self._proc_thread: Optional[threading.Thread] = None
@@ -385,11 +386,12 @@ class AppLockGuard:
             return self._enabled
 
     def set_enabled(self, enabled: bool) -> None:
+        """Temporarily pause or resume all locks in memory (auto-resumes on restart)."""
         with self._lock:
             self._enabled = bool(enabled)
             if not enabled:
                 self._release_all_pending_unlocked()
-        self.store.update_settings({"guard_enabled": bool(enabled)})
+        self.store.log_event("guard_resumed" if enabled else "guard_paused_temp", "system", "AppLock Guard", "memory_only")
 
     def is_session_unlocked(self, kind: str, key: str) -> bool:
         norm = normalize_exe_path(key) if kind == "app" else key

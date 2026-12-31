@@ -265,6 +265,7 @@ class AppLockController:
             is_guard_enabled=lambda: self.guard.is_enabled,
             on_exit=lambda: self._ui_queue.put(("request_exit",)),
             hotkey_name=str(self.store.get_setting("lock_all_hotkey", "Ctrl+Alt+L")),
+            pause_hotkey_name=str(self.store.get_setting("pause_hotkey", "Ctrl+Alt+P")),
             hide_icon=bool(self.store.get_setting("hide_tray_icon", False)),
         )
         self._watchdog_proc: Optional[subprocess.Popen] = None
@@ -290,6 +291,9 @@ class AppLockController:
             return {"ok": True}
         if cmd == "lock_all":
             self._ui_queue.put(("lock_all",))
+            return {"ok": True}
+        if cmd == "toggle_guard":
+            self._ui_queue.put(("toggle_guard_tray",))
             return {"ok": True}
         if cmd == "launch_chrome_picker":
             self._ui_queue.put(("launch_chrome_picker",))
@@ -369,6 +373,7 @@ class AppLockController:
             on_lock_all=self._lock_all_now,
             on_exit_app=self._request_exit,
             on_hotkey_change=self._update_hotkey,
+            on_pause_hotkey_change=self._update_pause_hotkey,
             on_stealth_change=self._update_stealth,
             on_watchdog_change=self._update_watchdog,
             on_runtime_deployed=self._relaunch_from_runtime,
@@ -376,6 +381,10 @@ class AppLockController:
 
     def _update_hotkey(self, hk: str) -> bool:
         self.tray.set_hotkey(hk)
+        return True
+
+    def _update_pause_hotkey(self, hk: str) -> bool:
+        self.tray.set_pause_hotkey(hk)
         return True
 
     def _update_stealth(self, hide: bool) -> None:
@@ -402,11 +411,20 @@ class AppLockController:
 
     def _toggle_guard_from_tray(self) -> None:
         if self.guard.is_enabled:
-            if not self._require_master_auth("pause AppLock protection"):
+            if not self._require_master_auth("temporarily pause all AppLock locks (auto-resumes on restart)"):
                 return
             self._set_guard_enabled(False)
+            phk = str(self.store.get_setting("pause_hotkey", "Ctrl+Alt+P"))
+            self.tray.show_notification(
+                "AppLock Paused Temporarily",
+                f"All locks stopped for this session. Press {phk} to resume, or restart Windows/AppLock to auto-enable.",
+            )
         else:
             self._set_guard_enabled(True)
+            self.tray.show_notification(
+                "AppLock Active",
+                "All AppLock protections are enabled again.",
+            )
 
     def _lock_all_now(self) -> None:
         self.guard.lock_all_now()
@@ -694,6 +712,9 @@ class AppLockController:
             self.ipc.secret = self.store.ipc_secret
 
         clear_stop_token()
+        # Ensure persisted flag cannot keep AppLock paused across restarts
+        if not bool(self.store.get_setting("guard_enabled", True)):
+            self.store.update_settings({"guard_enabled": True})
         self.ipc.start()
         self.guard.start()
         self.tray.start()
@@ -766,6 +787,7 @@ def main() -> int:
     parser.add_argument("--daemon", action="store_true", help="Run silently in system tray")
     parser.add_argument("--watchdog", type=int, metavar="PID", help="Authorized-exit watchdog for daemon")
     parser.add_argument("--lock-all", action="store_true", help="Lock and minimize all currently open locked sessions")
+    parser.add_argument("--toggle-pause", action="store_true", help="Temporarily pause or resume all locks (auto-resumes on restart)")
     parser.add_argument("--launch-chrome", metavar="PROFILE_DIR", help="Pre-launch lock gate for a Chrome profile")
     parser.add_argument("--launch-chrome-picker", action="store_true", help="Profile picker + lock gate before Chrome starts")
     parser.add_argument("--launch-app", metavar="EXE_PATH", help="Pre-launch lock gate for a Windows app")
@@ -778,6 +800,9 @@ def main() -> int:
         return _run_watchdog(store, args.watchdog)
     if args.lock_all:
         send_ipc_command(store.ipc_secret, {"cmd": "lock_all"})
+        return 0
+    if args.toggle_pause:
+        send_ipc_command(store.ipc_secret, {"cmd": "toggle_guard"})
         return 0
     if args.ifeo_gate:
         target = args.ifeo_gate[0]

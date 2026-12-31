@@ -620,6 +620,14 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertIsNotNone(tm_rule)
         self.assertTrue(self.store.verify_rule_password(tm_rule, "MasterTest#99"))
 
+        # Verify temporary pause stops locks in memory ONLY and auto-resumes on restart
+        g = AppLockGuard(store=self.store, on_lock_required=lambda r, s: None)
+        self.assertTrue(g.is_enabled)
+        g.set_enabled(False)
+        self.assertFalse(g.is_enabled)
+        g_restarted = AppLockGuard(store=self.store, on_lock_required=lambda r, s: None)
+        self.assertTrue(g_restarted.is_enabled)
+
         # Both visible tray (hide_icon=False) and Stealth tray (hide_icon=True) must start & stop without error
         for hide in (False, True):
             tray = TrayIcon(
@@ -629,6 +637,7 @@ class TestIntegrationPipeline(unittest.TestCase):
                 on_toggle_guard=lambda: None,
                 is_guard_enabled=lambda: True,
                 on_exit=lambda: None,
+                pause_hotkey_name="Ctrl+Alt+P",
                 hide_icon=hide,
             )
             tray.start()

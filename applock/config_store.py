@@ -57,6 +57,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "strict_background_guard": True,  # True = lock when opening/reopening after exit; False = shortcuts & Lock All only
         "max_failed_attempts": 5,
         "lock_all_hotkey": "Ctrl+Alt+L",
+        "pause_hotkey": "Ctrl+Alt+P",
         "intruder_capture_enabled": True,
         "intruder_delay_seconds": 5.0,
         "hide_tray_icon": False,
