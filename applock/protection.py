@@ -15,6 +15,7 @@ import ctypes
 import hashlib
 import hmac
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,99 @@ from .config_store import DATA_DIR
 
 TASK_NAME = "AppLockGuard_Protected"
 STOP_TOKEN_FILE = DATA_DIR / "stop.token"
+RUNTIME_DIR = DATA_DIR / "runtime"
+
+FILE_ATTRIBUTE_HIDDEN = 0x02
+FILE_ATTRIBUTE_SYSTEM = 0x04
+
+TAMPER_TOOL_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("Task Manager", r"%SystemRoot%\System32\Taskmgr.exe"),
+    ("Windows PowerShell", r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"),
+    ("PowerShell 7", "pwsh.exe"),
+    ("Command Prompt", r"%SystemRoot%\System32\cmd.exe"),
+    ("Windows Terminal", "wt.exe"),
+    ("Registry Editor", r"%SystemRoot%\regedit.exe"),
+    ("MMC (Task Scheduler / Services)", r"%SystemRoot%\System32\mmc.exe"),
+    ("System Configuration", r"%SystemRoot%\System32\msconfig.exe"),
+    ("Taskkill CLI", r"%SystemRoot%\System32\taskkill.exe"),
+    ("Task Scheduler CLI", r"%SystemRoot%\System32\schtasks.exe"),
+    ("Service Control CLI", r"%SystemRoot%\System32\sc.exe"),
+    ("Registry CLI", r"%SystemRoot%\System32\reg.exe"),
+    ("WMIC CLI", r"%SystemRoot%\System32\wbem\WMIC.exe"),
+    ("Process Explorer", "procexp.exe"),
+    ("Process Explorer 64", "procexp64.exe"),
+    ("System Informer", "SystemInformer.exe"),
+    ("Process Hacker", "ProcessHacker.exe"),
+)
+
+
+def _set_hidden_system_attr(path: Path) -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.kernel32.SetFileAttributesW(
+            str(path), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+        )
+    except Exception:
+        pass
+
+
+def discover_system_tamper_tools() -> list[tuple[str, str]]:
+    """Return existing system admin / command tools that could kill or remove AppLock."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for label, raw in TAMPER_TOOL_CANDIDATES:
+        expanded = os.path.expandvars(raw)
+        path: str | None = None
+        if os.path.isabs(expanded):
+            if os.path.isfile(expanded):
+                path = os.path.abspath(expanded)
+        else:
+            resolved = shutil.which(expanded)
+            if resolved and os.path.isfile(resolved):
+                path = os.path.abspath(resolved)
+        if path:
+            norm = os.path.normcase(path)
+            if norm not in seen:
+                seen.add(norm)
+                found.append((label, path))
+    return found
+
+
+def is_protected_runtime_installed() -> bool:
+    return (RUNTIME_DIR / "app_lock.py").is_file() and (RUNTIME_DIR / "applock" / "config_store.py").is_file()
+
+
+def sync_protected_runtime(source_root: Path) -> Path:
+    """Copy AppLock runtime into Hidden+System %LOCALAPPDATA%\\AppLockGuard\\runtime so Desktop deletion cannot remove it."""
+    src = source_root.resolve()
+    dst = RUNTIME_DIR.resolve()
+    dst.mkdir(parents=True, exist_ok=True)
+    if src != dst:
+        for fname in ("app_lock.py", "start_applock.vbs"):
+            fsrc = src / fname
+            if fsrc.is_file():
+                shutil.copy2(fsrc, dst / fname)
+        pkg_src = src / "applock"
+        pkg_dst = dst / "applock"
+        if pkg_src.is_dir():
+            pkg_dst.mkdir(parents=True, exist_ok=True)
+            for pyf in pkg_src.glob("*.py"):
+                shutil.copy2(pyf, pkg_dst / pyf.name)
+        mod_src = src / "models"
+        mod_dst = dst / "models"
+        if mod_src.is_dir():
+            mod_dst.mkdir(parents=True, exist_ok=True)
+            for mf in mod_src.iterdir():
+                if mf.is_file():
+                    target_m = mod_dst / mf.name
+                    if not target_m.exists() or target_m.stat().st_size != mf.stat().st_size:
+                        shutil.copy2(mf, target_m)
+    _set_hidden_system_attr(dst)
+    for sub in (dst / "applock", dst / "models"):
+        if sub.exists():
+            _set_hidden_system_attr(sub)
+    return (dst / "app_lock.py").resolve()
 
 
 def _pythonw_exe() -> str:
@@ -67,6 +161,25 @@ def clear_stop_token() -> None:
 def is_elevated_task_installed() -> bool:
     if os.name != "nt":
         return False
+    # Query Task Scheduler via COM first so locking schtasks.exe never blocks status checks
+    try:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        try:
+            svc = win32com.client.Dispatch("Schedule.Service")
+            svc.Connect()
+            folder = svc.GetFolder("\\")
+            folder.GetTask(TASK_NAME)
+            return True
+        finally:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+    except Exception:
+        pass
     try:
         r = subprocess.run(
             ["schtasks", "/Query", "/TN", TASK_NAME],

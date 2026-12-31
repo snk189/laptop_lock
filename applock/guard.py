@@ -717,6 +717,7 @@ class AppLockGuard:
         now = time.monotonic()
         prompts_to_fire: list[tuple[LockRule, str]] = []
 
+        suspended_now: list[int] = []
         with self._lock:
             for pid, norm, rule in app_matches:
                 term_until = self._terminating_pids.get(pid, 0.0)
@@ -752,6 +753,7 @@ class AppLockGuard:
                 if not pend.was_resting and pid not in pend.suspended_pids:
                     if _suspend_pid(pid):
                         pend.suspended_pids.add(pid)
+                        suspended_now.append(pid)
 
             for pid, rule in chrome_launches:
                 term_until = self._terminating_pids.get(pid, 0.0)
@@ -784,6 +786,22 @@ class AppLockGuard:
                         pend.suspended_pids.add(pid)
                 self._known_chrome_browser_pids.add(pid)
 
+        if suspended_now:
+            susp_set = set(suspended_now)
+            def _hide_susp(h: int, _: object) -> bool:
+                try:
+                    _, wpid = win32process.GetWindowThreadProcessId(h)
+                    if wpid in susp_set and win32gui.IsWindowVisible(h):
+                        _cloak_hwnd(h, True)
+                        ctypes.windll.user32.ShowWindowAsync(wt.HWND(h), win32con.SW_HIDE)
+                except Exception:
+                    pass
+                return True
+            try:
+                win32gui.EnumWindows(_hide_susp, None)
+            except Exception:
+                pass
+
         for rule, sid in prompts_to_fire:
             self.store.log_event("blocked", rule.kind, rule.display_name, "awaiting_auth")
             try:
@@ -798,7 +816,7 @@ class AppLockGuard:
                     self._scan_processes()
             except Exception:
                 pass
-            interval_ms = max(12, min(100, int(self.store.get_setting("process_poll_ms", 15))))
+            interval_ms = max(8, min(100, int(self.store.get_setting("process_poll_ms", 10))))
             time.sleep(interval_ms / 1000.0)
 
     # --- Window / Chrome-Profile Blocker ---

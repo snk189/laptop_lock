@@ -587,6 +587,39 @@ class TestIntegrationPipeline(unittest.TestCase):
             subprocess.run(["schtasks", "/Delete", "/TN", "AppLockGuard_UnitTest_Probe", "/F"], capture_output=True)
             probe_file.unlink(missing_ok=True)
 
+        # Tamper-tool discovery & Hidden+System protected runtime deployment (survives Desktop deletion)
+        tools = prot.discover_system_tamper_tools()
+        tool_names = {os.path.basename(p).lower() for _, p in tools}
+        self.assertIn("taskmgr.exe", tool_names)
+        self.assertIn("powershell.exe", tool_names)
+        self.assertIn("cmd.exe", tool_names)
+        self.assertIn("taskkill.exe", tool_names)
+
+        from applock.ifeo import IFEO_BLOCKLIST
+        self.assertNotIn("taskmgr.exe", IFEO_BLOCKLIST)
+        self.assertNotIn("powershell.exe", IFEO_BLOCKLIST)
+        self.assertNotIn("taskkill.exe", IFEO_BLOCKLIST)
+        self.assertIn("chrome.exe", IFEO_BLOCKLIST)
+        self.assertIn("pythonw.exe", IFEO_BLOCKLIST)
+
+        # Sync protected runtime into isolated temp dir & test set_app_lock_using_master
+        orig_rt = prot.RUNTIME_DIR
+        with tempfile.TemporaryDirectory() as td:
+            prot.RUNTIME_DIR = Path(td) / "runtime"
+            try:
+                rt_entry = prot.sync_protected_runtime(ROOT)
+                self.assertTrue(rt_entry.is_file())
+                self.assertTrue(prot.is_protected_runtime_installed())
+                self.assertTrue((prot.RUNTIME_DIR / "models" / "face_detection_yunet_2023mar.onnx").is_file())
+            finally:
+                prot.RUNTIME_DIR = orig_rt
+
+        tm_path = next(p for _, p in tools if os.path.basename(p).lower() == "taskmgr.exe")
+        self.store.set_app_lock_using_master(tm_path, "Task Manager")
+        tm_rule = self.store.get_app_rule(tm_path)
+        self.assertIsNotNone(tm_rule)
+        self.assertTrue(self.store.verify_rule_password(tm_rule, "MasterTest#99"))
+
         # Both visible tray (hide_icon=False) and Stealth tray (hide_icon=True) must start & stop without error
         for hide in (False, True):
             tray = TrayIcon(

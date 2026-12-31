@@ -45,8 +45,11 @@ from .ifeo import (
     list_active_ifeo_hooks,
 )
 from .protection import (
+    discover_system_tamper_tools,
     install_elevated_task,
     is_elevated_task_installed,
+    is_protected_runtime_installed,
+    sync_protected_runtime,
     uninstall_elevated_task,
 )
 from .shortcuts import (
@@ -1662,6 +1665,7 @@ class DashboardWindow:
         on_hotkey_change: Optional[Callable[[str], bool]] = None,
         on_stealth_change: Optional[Callable[[bool], None]] = None,
         on_watchdog_change: Optional[Callable[[bool], None]] = None,
+        on_runtime_deployed: Optional[Callable[[Path], None]] = None,
     ):
         self.parent = parent
         self.store = store
@@ -1674,6 +1678,7 @@ class DashboardWindow:
         self.on_hotkey_change = on_hotkey_change
         self.on_stealth_change = on_stealth_change
         self.on_watchdog_change = on_watchdog_change
+        self.on_runtime_deployed = on_runtime_deployed
 
         self._profiles: list[ChromeProfileInfo] = []
 
@@ -1996,10 +2001,16 @@ class DashboardWindow:
         _btn(brow2, "Create Desktop Shortcuts", self._create_desktop_controls, bg=SURFACE_ALT, hover="#283548").pack(side="left")
 
         brow3 = tk.Frame(scard, bg=SURFACE)
-        brow3.pack(fill="x", padx=16, pady=(0, 12))
+        brow3.pack(fill="x", padx=16, pady=(0, 8))
         self._admin_task_btn = _btn(brow3, "Install Admin Background Task (Anti-Kill)", self._toggle_admin_task, bg=SURFACE_ALT, hover="#283548")
         self._admin_task_btn.pack(side="left", padx=(0, 6))
-        _btn(brow3, "Lock Task Manager (taskmgr.exe)", self._lock_taskmgr, bg=SURFACE_ALT, hover="#283548").pack(side="left")
+        _btn(brow3, "Lock All Tamper & Admin Tools", self._lock_all_tamper_tools, bg=WARNING, fg="#0b1120", hover="#d97706", bold=True).pack(side="left")
+
+        brow4 = tk.Frame(scard, bg=SURFACE)
+        brow4.pack(fill="x", padx=16, pady=(0, 12))
+        self._runtime_btn = _btn(brow4, "Deploy Hidden Copy (Survives Desktop Delete)", self._deploy_protected_runtime, bg=SURFACE_ALT, hover="#283548")
+        self._runtime_btn.pack(side="left", padx=(0, 6))
+        _btn(brow4, "Lock Task Manager (taskmgr.exe)", self._lock_taskmgr, bg=SURFACE_ALT, hover="#283548").pack(side="left")
 
         ncard = tk.Frame(container, bg="#172033", highlightthickness=1, highlightbackground=BORDER)
         ncard.pack(fill="x", padx=(0, 6), pady=(0, 8))
@@ -2110,6 +2121,12 @@ class DashboardWindow:
             self._admin_task_btn.config(
                 text="Uninstall Admin Background Task" if installed else "Install Admin Background Task (Anti-Kill)",
                 bg=SUCCESS if installed else SURFACE_ALT,
+            )
+        if hasattr(self, "_runtime_btn"):
+            rt_ok = is_protected_runtime_installed()
+            self._runtime_btn.config(
+                text="Sync Hidden Copy (Protected in AppData)" if rt_ok else "Deploy Hidden Copy (Survives Desktop Delete)",
+                bg=SUCCESS if rt_ok else SURFACE_ALT,
             )
 
     def _refresh_log(self) -> None:
@@ -2411,6 +2428,75 @@ class DashboardWindow:
             messagebox.showerror("Not Found", f"Could not find {tm}", parent=self.win)
             return
         self._lock_exe("Task Manager", tm)
+
+    def _lock_all_tamper_tools(self) -> None:
+        tools = discover_system_tamper_tools()
+        if not tools:
+            messagebox.showinfo("None Found", "No system admin tools were detected.", parent=self.win)
+            return
+        names = ", ".join(os.path.basename(p) for _, p in tools)
+        if not messagebox.askyesno(
+            "Lock All Tamper & Admin Tools",
+            f"Lock {len(tools)} system/command tools behind your Master Password & Face ID?\n\n"
+            f"{names}\n\n"
+            "Anyone trying to run Task Manager, PowerShell, CMD, Taskkill, Registry Editor, "
+            "Task Scheduler, or Service commands will be blocked immediately.",
+            parent=self.win,
+        ):
+            return
+        for label, exe_path in tools:
+            self.store.set_app_lock_using_master(exe_path, label, allow_face_id=True)
+        self.store.log_event("tamper_tools_locked", "system", f"{len(tools)} tools", "master+face")
+        self._refresh_apps()
+
+        if messagebox.askyesno(
+            "Zero-Delay Kernel Block (IFEO)?",
+            "Also enable 0ms OS Kernel Pre-Launch Lock (IFEO) on these tools?\n\n"
+            "Recommended: blocks them BEFORE they even flash a window or run a single command line "
+            "(requires one Administrator UAC prompt).",
+            parent=self.win,
+        ):
+            exes = [
+                os.path.basename(p).lower()
+                for _, p in tools
+                if os.path.basename(p).lower() not in IFEO_BLOCKLIST
+            ]
+            ok = apply_ifeo_changes_elevated(exes, [], self.app_entry)
+            if ok:
+                self.store.log_event("ifeo_enabled", "system", f"{len(exes)} tamper tools", "admin_uac")
+                messagebox.showinfo("Locked (0ms Kernel Block)", f"All {len(tools)} tools are now blocked before execution.", parent=self.win)
+            else:
+                messagebox.showwarning("IFEO Cancelled", "Tools are still protected by 10ms background Guard, but IFEO UAC was cancelled.", parent=self.win)
+        else:
+            messagebox.showinfo("Tamper Tools Locked", f"Locked {len(tools)} tools behind Master Password & Face ID.", parent=self.win)
+
+    def _deploy_protected_runtime(self) -> None:
+        try:
+            rt_entry = sync_protected_runtime(self.app_entry.parent)
+            if is_autostart_enabled():
+                set_autostart_enabled(True, rt_entry)
+            create_control_shortcuts(rt_entry)
+            patch_existing_chrome_shortcuts(self.store, rt_entry)
+            patch_existing_app_shortcuts(self.store, rt_entry)
+            if is_elevated_task_installed():
+                install_elevated_task(rt_entry)
+            active_ifeo = list_active_ifeo_hooks(self.app_entry)
+            if active_ifeo and rt_entry.resolve() != self.app_entry.resolve():
+                apply_ifeo_changes_elevated(active_ifeo, [], rt_entry)
+            self.app_entry = rt_entry
+            self._refresh_face_info()
+            self._refresh_chrome()
+            self.store.log_event("runtime_deployed", "system", str(rt_entry.parent), "hidden_system")
+            messagebox.showinfo(
+                "Hidden Copy Deployed",
+                f"AppLock Guard runtime is now installed in a Hidden+System folder:\n{rt_entry.parent}\n\n"
+                "Deleting the Desktop folder will NOT remove AppLock Guard or stop Windows auto-start.",
+                parent=self.win,
+            )
+            if self.on_runtime_deployed:
+                self.on_runtime_deployed(rt_entry)
+        except Exception as exc:
+            messagebox.showerror("Deploy Failed", str(exc), parent=self.win)
 
     def _enable_ifeo_all(self) -> None:
         exes = [

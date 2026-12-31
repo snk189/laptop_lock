@@ -24,7 +24,9 @@ from typing import Iterable
 IFEO_ROOT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
 DEBUG_ONLY_THIS_PROCESS = 0x00000002
 
-# Never put IFEO on system processes or multi-process sandboxed browsers
+# Never put IFEO on core Windows shell/runtime processes or multi-process sandboxed browsers.
+# Tamper/admin tools (taskmgr, powershell, cmd, regedit, mmc, taskkill, schtasks, etc.) ARE allowed
+# when the user explicitly locks them with OS Kernel Pre-Launch Lock (0ms block before execution).
 IFEO_BLOCKLIST = {
     "chrome.exe",
     "msedge.exe",
@@ -32,11 +34,6 @@ IFEO_BLOCKLIST = {
     "python.exe",
     "pythonw.exe",
     "explorer.exe",
-    "taskmgr.exe",
-    "regedit.exe",
-    "cmd.exe",
-    "powershell.exe",
-    "pwsh.exe",
     "conhost.exe",
     "svchost.exe",
     "winlogon.exe",
@@ -212,21 +209,48 @@ def apply_ifeo_changes_elevated(enable_exes: list[str], disable_exes: list[str],
     tmp_py = Path(tempfile.gettempdir()) / "applock_ifeo_apply.py"
     tmp_py.write_text(script, encoding="utf-8")
 
-    # ShellExecuteW with "runas" triggers native Windows UAC elevation prompt
-    res = ctypes.windll.shell32.ShellExecuteW(
-        None, "runas", _pythonw_exe(), f'"{tmp_py}"', str(app_entry.parent), 0
-    )
-    if res <= 32:
+    # Run elevated script and wait cleanly up to 30s for UAC + completion
+    class _SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("fMask", ctypes.c_ulong),
+            ("hwnd", wt.HWND),
+            ("lpVerb", wt.LPCWSTR),
+            ("lpFile", wt.LPCWSTR),
+            ("lpParameters", wt.LPCWSTR),
+            ("lpDirectory", wt.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wt.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wt.LPCWSTR),
+            ("hkeyClass", wt.HKEY),
+            ("dwHotKey", wt.DWORD),
+            ("hIconOrMonitor", wt.HANDLE),
+            ("hProcess", wt.HANDLE),
+        ]
+
+    sei = _SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(sei)
+    sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = _pythonw_exe()
+    sei.lpParameters = f'"{tmp_py}"'
+    sei.lpDirectory = str(app_entry.parent)
+    sei.nShow = 0
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)) or not sei.hProcess:
         return False
-    # Briefly wait for elevated script to commit registry writes
-    import time
-    for _ in range(30):
-        time.sleep(0.15)
-        if all(is_ifeo_enabled_for_exe(e, app_entry) for e in enable_clean) and not any(
-            is_ifeo_enabled_for_exe(e, app_entry) for e in disable_clean
-        ):
-            break
-    return True
+    try:
+        ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, 30000)
+        exit_code = wt.DWORD(1)
+        ctypes.windll.kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code))
+        return int(exit_code.value) == 0
+    finally:
+        ctypes.windll.kernel32.CloseHandle(sei.hProcess)
+        try:
+            tmp_py.unlink(missing_ok=True)
+            tmp_json.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _apply_ifeo_direct(enable_exes: list[str], disable_exes: list[str], dbg_cmd: str) -> None:

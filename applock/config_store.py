@@ -471,6 +471,29 @@ class ConfigStore:
             self.save()
             return norm
 
+    def set_app_lock_using_master(
+        self,
+        exe_path: str,
+        display_name: str,
+        allow_face_id: bool = True,
+    ) -> str:
+        """Lock exe_path using the existing Argon2id master password hash + Face ID."""
+        norm = normalize_exe_path(exe_path)
+        with self._lock:
+            pw_hash = self._data.get("master_password_hash", "")
+            if not pw_hash:
+                raise ValueError("Master password must be set first.")
+            self._data["apps"][norm] = {
+                "display_name": display_name,
+                "exe_path": os.path.abspath(exe_path.strip().strip('"')),
+                "password_hash": pw_hash,
+                "enabled": True,
+                "allow_face_id": bool(allow_face_id),
+                "allow_master_fallback": True,
+            }
+            self.save()
+            return norm
+
     def remove_app_lock(self, exe_path_or_key: str) -> None:
         norm = normalize_exe_path(exe_path_or_key)
         with self._lock:

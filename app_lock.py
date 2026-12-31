@@ -306,6 +306,19 @@ class AppLockController:
                 self._ui_queue.put(("launch_app", key))
                 return {"ok": True}
             return {"ok": False, "error": "bad_args"}
+        if cmd == "ifeo_gate":
+            exe = str(payload.get("exe", ""))
+            extra_args = list(payload.get("args", []) or [])
+            if not exe:
+                return {"ok": False, "error": "bad_args"}
+            norm = normalize_exe_path(exe)
+            rule = self.store.get_app_rule(norm)
+            if not self.guard.is_enabled or rule is None or not rule.enabled:
+                return {"ok": True, "allow": True}
+            if self.guard.is_session_unlocked("app", rule.key):
+                return {"ok": True, "allow": True}
+            self._ui_queue.put(("ifeo_gate", exe, extra_args))
+            return {"ok": True, "handed_off": True}
         if cmd == "notify_intruders":
             self._ui_queue.put(("notify_intruders_balloon",))
             return {"ok": True}
@@ -358,6 +371,7 @@ class AppLockController:
             on_hotkey_change=self._update_hotkey,
             on_stealth_change=self._update_stealth,
             on_watchdog_change=self._update_watchdog,
+            on_runtime_deployed=self._relaunch_from_runtime,
         )
 
     def _update_hotkey(self, hk: str) -> bool:
@@ -415,6 +429,43 @@ class AppLockController:
         self.guard.stop()
         self.ipc.stop()
         self.tray.stop()
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _relaunch_from_runtime(self, runtime_entry: Path) -> None:
+        """Cleanly hand off the active guard daemon to the Hidden+System protected runtime copy."""
+        global _SINGLETON_MUTEX_HANDLE
+        if self._exiting or runtime_entry.resolve() == APP_ENTRY.resolve():
+            return
+        self._exiting = True
+        from applock.protection import write_authorized_stop_token
+        write_authorized_stop_token(self.store.ipc_secret)
+        if self._watchdog_proc and self._watchdog_proc.poll() is None:
+            try:
+                self._watchdog_proc.terminate()
+            except Exception:
+                pass
+        self.guard.stop()
+        self.ipc.stop()
+        self.tray.stop()
+        if _SINGLETON_MUTEX_HANDLE:
+            try:
+                ctypes.windll.kernel32.CloseHandle(_SINGLETON_MUTEX_HANDLE)
+                _SINGLETON_MUTEX_HANDLE = None
+            except Exception:
+                pass
+        try:
+            subprocess.Popen(
+                [_pythonw_exe(), str(runtime_entry)],
+                cwd=str(runtime_entry.parent),
+                close_fds=True,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+        except Exception:
+            pass
         try:
             self.root.quit()
             self.root.destroy()
@@ -521,6 +572,41 @@ class AppLockController:
             target_kind=kind,
         )
 
+    def _warm_ifeo_gate(self, target_exe: str, extra_args: list[str]) -> None:
+        """Show instant pre-warmed LockPromptDialog for an IFEO-intercepted .exe and launch via DEBUG_ONLY_THIS_PROCESS."""
+        from applock.ifeo import launch_bypassing_ifeo
+        from applock.ui import LockPromptDialog
+
+        norm = normalize_exe_path(target_exe)
+        rule = self.store.get_app_rule(norm)
+        if not self.guard.is_enabled or rule is None or not rule.enabled or self.guard.is_session_unlocked("app", rule.key):
+            launch_bypassing_ifeo(os.path.abspath(target_exe), extra_args)
+            return
+
+        def _done(method: Optional[str]) -> None:
+            if not method:
+                self.store.log_event("cancelled_ifeo", "app", rule.display_name, "")
+                return
+            self.store.log_event("unlocked_ifeo", "app", rule.display_name, method)
+            self.guard.grant_allow_ticket("app", rule.key, ttl_seconds=15.0)
+            launch_bypassing_ifeo(rule.exe_path or os.path.abspath(target_exe), extra_args)
+            self.root.after(220, self._maybe_notify_intruders)
+
+        LockPromptDialog(
+            parent=self.root,
+            store=self.store,
+            title_label=rule.display_name,
+            subtitle="Blocked before execution — Camera Face ID or password (no Windows Hello PIN).",
+            rate_key=f"app:{rule.key}",
+            verify_password_fn=lambda pw: self.store.verify_rule_password(rule, pw),
+            allow_face_id=rule.allow_face_id,
+            auto_start_camera=bool(self.store.get_setting("auto_start_camera", True)),
+            on_reset_password=_make_rule_reset_cb(self.store, rule),
+            on_done=_done,
+            use_shield=False,
+            target_kind="app",
+        )
+
     def _maybe_notify_intruders(self) -> None:
         self.store.reload()
         cnt = self.store.count_unseen_intruders()
@@ -557,6 +643,8 @@ class AppLockController:
                     self._warm_launch_gate("chrome", item[1])
                 elif kind == "launch_app":
                     self._warm_launch_gate("app", item[1])
+                elif kind == "ifeo_gate":
+                    self._warm_ifeo_gate(item[1], item[2])
                 elif kind == "notify_intruders_balloon":
                     cnt = self.store.count_unseen_intruders()
                     if cnt > 0:
@@ -694,6 +782,12 @@ def main() -> int:
     if args.ifeo_gate:
         target = args.ifeo_gate[0]
         extra = args.ifeo_gate[1:]
+        resp = send_ipc_command(store.ipc_secret, {"cmd": "ifeo_gate", "exe": target, "args": extra})
+        if resp and resp.get("ok"):
+            if resp.get("allow"):
+                from applock.ifeo import launch_bypassing_ifeo
+                launch_bypassing_ifeo(os.path.abspath(target), extra)
+            return 0
         return _run_ifeo_gate(store, target, extra)
     if args.launch_chrome_picker:
         resp = send_ipc_command(store.ipc_secret, {"cmd": "launch_chrome_picker"})
