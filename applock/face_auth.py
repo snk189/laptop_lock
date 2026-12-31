@@ -57,7 +57,34 @@ def is_camera_shutter_open(frame: Optional[np.ndarray]) -> bool:
     mean_val = float(np.mean(gray))
     std_val = float(np.std(gray))
     # Closed shutter / covered lens is dark and uniform (low mean & low contrast)
-    return mean_val >= 14.0 and std_val >= 6.0
+    return mean_val >= 20.0 and std_val >= 10.0
+
+
+def is_color_frame(frame: Optional[np.ndarray]) -> bool:
+    """Return True if frame has real RGB chromaticity rather than monochrome/IR."""
+    if frame is None or frame.ndim != 3 or frame.shape[2] < 3:
+        return False
+    b = frame[:, :, 0].astype(np.int16)
+    g = frame[:, :, 1].astype(np.int16)
+    r = frame[:, :, 2].astype(np.int16)
+    rg = float(np.mean(np.abs(r - g)))
+    rb = float(np.mean(np.abs(r - b)))
+    return rg > 2.5 or rb > 2.5
+
+
+def frame_quality_score(frame: np.ndarray, obs: Optional["FaceObservation"] = None) -> float:
+    """Score frame quality for intruder capture: prefers real RGB color + detected face + sharpness + good exposure."""
+    bgr = _normalize_frame_bgr(frame)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    mean_b = float(np.mean(gray))
+    # Ideal brightness around 90-170
+    exposure_score = max(0.0, 100.0 - abs(mean_b - 125.0))
+    color_bonus = 2000.0 if is_color_frame(bgr) else 0.0
+    face_bonus = 0.0
+    if obs is not None and obs.detected:
+        face_bonus = 1000.0 + float(obs.score) * 300.0
+    return color_bonus + face_bonus + min(sharpness, 400.0) + exposure_score
 
 
 _CAMERA_LOCK = threading.Lock()
@@ -214,6 +241,27 @@ class FaceEngine:
             eye_brightness=eye_metric,
             face_count=len(faces),
         )
+
+    def detect_all_faces(self, frame: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+        """Return all detected faces as [(x, y, w, h, score), ...] for highlighting alerts."""
+        bgr = _normalize_frame_bgr(frame)
+        if bgr is None or bgr.size == 0:
+            return []
+        h, w = bgr.shape[:2]
+        with self._lock:
+            if (w, h) != self._input_size:
+                self._detector.setInputSize((w, h))
+                self._input_size = (w, h)
+            _, faces = self._detector.detect(bgr)
+        if faces is None or len(faces) == 0:
+            return []
+        out = []
+        for f in faces:
+            x, y, bw, bh = [int(v) for v in f[:4]]
+            sc = float(f[14])
+            if bw >= 32 and bh >= 32:
+                out.append((x, y, bw, bh, sc))
+        return out
 
     @staticmethod
     def match_embeddings(

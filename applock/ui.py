@@ -29,6 +29,7 @@ from .face_auth import (
     _CAMERA_LOCK,
     FaceEngine,
     LivenessTracker,
+    frame_quality_score,
     get_face_engine,
     is_camera_shutter_open,
     list_cameras,
@@ -540,7 +541,26 @@ class IntruderAlertDialog:
         raw = self.store.load_intruder_image_bytes(a.get("id", ""))
         if raw:
             try:
-                im = Image.open(io.BytesIO(raw))
+                arr = np.frombuffer(raw, dtype=np.uint8)
+                bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if bgr is not None and bgr.size > 0:
+                    # Highlight all detected faces cleanly on the viewer image
+                    try:
+                        faces = get_face_engine().detect_all_faces(bgr)
+                        for fi, (fx, fy, fw, fh, fsc) in enumerate(faces, start=1):
+                            # Crisp red/amber highlight box + label
+                            cv2.rectangle(bgr, (fx, fy), (fx + fw, fy + fh), (68, 68, 239), 3)
+                            lbl = f"INTRUDER #{fi} ({int(fsc * 100)}%)"
+                            ty = max(22, fy - 8)
+                            (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                            cv2.rectangle(bgr, (fx, ty - th - 6), (fx + tw + 10, ty + 4), (68, 68, 239), -1)
+                            cv2.putText(bgr, lbl, (fx + 5, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
+                    except Exception:
+                        pass
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    im = Image.fromarray(rgb)
+                else:
+                    im = Image.open(io.BytesIO(raw))
                 im.thumbnail((400, 280), Image.Resampling.LANCZOS)
                 self._photo_ref = ImageTk.PhotoImage(im)
                 self._img_lbl.config(image=self._photo_ref, text="")
@@ -839,7 +859,10 @@ class LockPromptDialog:
             intruder_enabled = bool(self.store.get_setting("intruder_capture_enabled", True))
             intruder_delay = max(2.0, float(self.store.get_setting("intruder_delay_seconds", 5.0)))
             intruder_saved = False
+            open_shutter_streak = 0
+            open_shutter_since: Optional[float] = None
             best_intruder_frame: Optional[np.ndarray] = None
+            best_intruder_score: float = -1.0
             best_face_detected = False
             try:
                 while not self._cam_stop.is_set() and (time.monotonic() - start) < 35.0:
@@ -861,37 +884,51 @@ class LockPromptDialog:
                         self._push_cam(("verified",))
                         return
 
-                    # Track best open-shutter frame and silently capture after 5s if unrecognized
+                    # 5s open-shutter timer: only starts AFTER shutter is genuinely open, skipping 0.6s warmup!
                     if intruder_enabled and not intruder_saved:
+                        now_t = time.monotonic()
                         if is_camera_shutter_open(frame):
-                            if obs.detected:
-                                best_intruder_frame = frame.copy()
-                                best_face_detected = True
-                            elif best_intruder_frame is None and not best_face_detected:
-                                best_intruder_frame = frame.copy()
+                            open_shutter_streak += 1
+                            if open_shutter_streak >= 3:
+                                if open_shutter_since is None:
+                                    open_shutter_since = now_t
+                                elapsed_open = now_t - open_shutter_since
+                                # Skip initial 0.6s auto-exposure/white-balance warmup frames
+                                if elapsed_open >= 0.6:
+                                    qscore = frame_quality_score(frame, obs)
+                                    if qscore > best_intruder_score:
+                                        best_intruder_score = qscore
+                                        best_intruder_frame = frame.copy()
+                                        best_face_detected = bool(obs.detected)
 
-                        if (time.monotonic() - start) >= intruder_delay and best_intruder_frame is not None:
-                            if is_camera_shutter_open(best_intruder_frame):
-                                try:
-                                    ok_enc, buf = cv2.imencode(
-                                        ".jpg", best_intruder_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
-                                    )
-                                    if ok_enc:
-                                        self.store.save_intruder_capture(
-                                            buf.tobytes(),
-                                            self.title_label,
-                                            self.target_kind,
-                                            best_face_detected,
+                                if elapsed_open >= intruder_delay and best_intruder_frame is not None:
+                                    try:
+                                        ok_enc, buf = cv2.imencode(
+                                            ".jpg", best_intruder_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 90]
                                         )
-                                        self.store.log_event(
-                                            "intruder_captured",
-                                            self.target_kind,
-                                            self.title_label,
-                                            "face" if best_face_detected else "camera_open",
-                                        )
-                                except Exception:
-                                    pass
-                            intruder_saved = True  # Attempt once silently per lock session
+                                        if ok_enc:
+                                            self.store.save_intruder_capture(
+                                                buf.tobytes(),
+                                                self.title_label,
+                                                self.target_kind,
+                                                best_face_detected,
+                                            )
+                                            self.store.log_event(
+                                                "intruder_captured",
+                                                self.target_kind,
+                                                self.title_label,
+                                                "face" if best_face_detected else "camera_open",
+                                            )
+                                    except Exception:
+                                        pass
+                                    intruder_saved = True
+                        else:
+                            # Shutter closed / covered -> reset 5s timer!
+                            open_shutter_streak = 0
+                            open_shutter_since = None
+                            best_intruder_frame = None
+                            best_intruder_score = -1.0
+                            best_face_detected = False
 
                     time.sleep(0.015)
                 if not self._cam_stop.is_set():

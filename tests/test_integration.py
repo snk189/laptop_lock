@@ -492,22 +492,36 @@ class TestIntegrationPipeline(unittest.TestCase):
                 self.assertEqual(exe, "chrome.exe", f"Non-chrome process {exe} poisoned {sid}!")
 
     def test_12_intruder_shutter_check_encryption_and_alert_dialog(self) -> None:
-        """Verify closed-shutter rejection, AES-256-GCM encrypted intruder capture, and owner notification dialog."""
+        """Verify closed-shutter rejection, color quality scoring, encrypted intruder capture, and face-highlighted viewer."""
         import cv2
         import numpy as np
-        from applock.face_auth import is_camera_shutter_open
+        from applock.face_auth import (
+            FaceObservation,
+            frame_quality_score,
+            get_face_engine,
+            is_camera_shutter_open,
+            is_color_frame,
+        )
         from applock.ui import IntruderAlertDialog
 
         # Closed shutter (black) and uniform covered frame must be rejected
         self.assertFalse(is_camera_shutter_open(np.zeros((120, 160, 3), dtype=np.uint8)))
         self.assertFalse(is_camera_shutter_open(np.full((120, 160, 3), 80, dtype=np.uint8)))
 
-        # Open lit textured scene must pass shutter check
+        # Monochrome vs true RGB color frame scoring
         rng = np.random.default_rng(42)
-        lit = rng.integers(40, 220, size=(120, 160, 3), dtype=np.uint8)
-        self.assertTrue(is_camera_shutter_open(lit))
+        gray_3ch = np.repeat(rng.integers(40, 220, size=(120, 160, 1), dtype=np.uint8), 3, axis=2)
+        color_img = rng.integers(40, 220, size=(120, 160, 3), dtype=np.uint8)
+        self.assertTrue(is_camera_shutter_open(color_img))
+        self.assertFalse(is_color_frame(gray_3ch))
+        self.assertTrue(is_color_frame(color_img))
+        self.assertGreater(
+            frame_quality_score(color_img, FaceObservation(detected=True, score=0.95)),
+            frame_quality_score(gray_3ch, FaceObservation(detected=True, score=0.95)),
+        )
+        self.assertIsInstance(get_face_engine().detect_all_faces(color_img), list)
 
-        ok, buf = cv2.imencode(".jpg", lit)
+        ok, buf = cv2.imencode(".jpg", color_img)
         self.assertTrue(ok)
         jpg_bytes = buf.tobytes()
         entry_id = self.store.save_intruder_capture(jpg_bytes, "Chrome: RVCE", "chrome", True)
@@ -523,13 +537,14 @@ class TestIntegrationPipeline(unittest.TestCase):
         # Decrypted bytes match exact JPEG
         self.assertEqual(self.store.load_intruder_image_bytes(entry_id), jpg_bytes)
 
-        # Owner IntruderAlertDialog renders and marks seen on acknowledge
+        # Owner IntruderAlertDialog renders, runs face highlight, and marks seen on acknowledge
         root = tk.Tk()
         root.withdraw()
         try:
             dlg = IntruderAlertDialog(root, self.store, unseen_only=True, modal=False)
             dlg.win.update_idletasks()
             self.assertEqual(len(dlg.alerts), 1)
+            self.assertIsNotNone(dlg._photo_ref)
             dlg._mark_seen_and_close()
             self.assertEqual(self.store.count_unseen_intruders(), 0)
         finally:
