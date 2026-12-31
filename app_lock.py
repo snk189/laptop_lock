@@ -1,10 +1,12 @@
 """AppLock Guard - Main entry point.
 
 Modes:
-  python app_lock.py                         Start background guard + open Dashboard
-  python app_lock.py --daemon                Start background guard + tray icon silently
-  python app_lock.py --launch-chrome "Prof"  Pre-launch gate for a Chrome profile
-  python app_lock.py --launch-app "C:\\..."  Pre-launch gate for a Windows app (.exe)
+  python app_lock.py                               Start background guard + open Dashboard
+  python app_lock.py --daemon                      Start background guard + tray icon silently
+  python app_lock.py --launch-chrome "Profile 12"  Pre-launch gate for a Chrome profile
+  python app_lock.py --launch-chrome-picker        Profile picker + lock gate before Chrome starts
+  python app_lock.py --launch-app "C:\\..."        Pre-launch gate for a Windows app (.exe)
+  python app_lock.py --ifeo-gate "C:\\..." [args]  Windows IFEO kernel pre-execution gate
 """
 
 from __future__ import annotations
@@ -28,9 +30,16 @@ from applock import APP_NAME
 from applock.chrome_utils import launch_chrome_profile
 from applock.config_store import ConfigStore, LockRule, normalize_exe_path
 from applock.guard import AppLockGuard
+from applock.ifeo import launch_bypassing_ifeo
 from applock.ipc import IPCServer, send_ipc_command
 from applock.tray import TrayIcon
-from applock.ui import DashboardWindow, FirstRunWizard, LockPromptDialog, enable_dpi_awareness
+from applock.ui import (
+    ChromeProfileGateDialog,
+    DashboardWindow,
+    FirstRunWizard,
+    LockPromptDialog,
+    enable_dpi_awareness,
+)
 
 
 def _pythonw_exe() -> str:
@@ -46,6 +55,17 @@ def _start_background_daemon() -> None:
         close_fds=True,
         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
     )
+
+
+def _grant_allow_with_daemon(store: ConfigStore, kind: str, key: str) -> None:
+    resp = send_ipc_command(store.ipc_secret, {"cmd": "allow", "kind": kind, "key": key})
+    if resp is None:
+        _start_background_daemon()
+        for _ in range(20):
+            time.sleep(0.1)
+            resp = send_ipc_command(store.ipc_secret, {"cmd": "allow", "kind": kind, "key": key})
+            if resp is not None:
+                break
 
 
 def _make_rule_reset_cb(store: ConfigStore, rule: LockRule) -> Callable[[str], None]:
@@ -71,6 +91,25 @@ def _make_rule_reset_cb(store: ConfigStore, rule: LockRule) -> Callable[[str], N
     return _reset
 
 
+def _run_chrome_picker_gate(store: ConfigStore) -> int:
+    enable_dpi_awareness()
+    root = tk.Tk()
+    root.withdraw()
+
+    if not store.is_initialized:
+        wiz = FirstRunWizard(root, store)
+        if not wiz.completed:
+            root.destroy()
+            return 1
+
+    picker = ChromeProfileGateDialog(root, store)
+    pdir = picker.selected_profile_dir
+    root.destroy()
+    if not pdir:
+        return 1
+    return _run_prelaunch_gate(store, "chrome", pdir)
+
+
 def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
     """Prompt BEFORE launching Chrome profile or app executable."""
     enable_dpi_awareness()
@@ -89,14 +128,15 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
 
     if rule is None or not rule.enabled:
         root.destroy()
+        _grant_allow_with_daemon(store, kind, target)
         _launch_target(kind, target)
         return 0
 
     title = f"Chrome: {rule.display_name}" if kind == "chrome" else rule.display_name
     subtitle = (
-        f"Profile [{rule.key}] — enter profile password or use Camera Face ID (no Windows Hello PIN)."
+        f"Profile [{rule.key}] — Camera Face ID or password (no Windows Hello PIN)."
         if kind == "chrome"
-        else "Enter app password or use Camera Face ID (no Windows Hello PIN)."
+        else "Camera Face ID or password (no Windows Hello PIN)."
     )
 
     dlg = LockPromptDialog(
@@ -107,7 +147,7 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
         rate_key=f"{kind}:{rule.key}",
         verify_password_fn=lambda pw: store.verify_rule_password(rule, pw),
         allow_face_id=rule.allow_face_id,
-        auto_start_camera=False,
+        auto_start_camera=bool(store.get_setting("auto_start_camera", True)),
         on_reset_password=_make_rule_reset_cb(store, rule),
         use_shield=True,
     )
@@ -119,17 +159,48 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
         return 1
 
     store.log_event("unlocked_prelaunch", kind, rule.display_name, method)
-
-    resp = send_ipc_command(store.ipc_secret, {"cmd": "allow", "kind": kind, "key": rule.key})
-    if resp is None:
-        _start_background_daemon()
-        for _ in range(20):
-            time.sleep(0.1)
-            resp = send_ipc_command(store.ipc_secret, {"cmd": "allow", "kind": kind, "key": rule.key})
-            if resp is not None:
-                break
-
+    _grant_allow_with_daemon(store, kind, rule.key)
     _launch_target(kind, rule.exe_path if kind == "app" else rule.key)
+    return 0
+
+
+def _run_ifeo_gate(store: ConfigStore, target_exe: str, extra_args: list[str]) -> int:
+    """Called directly by Windows kernel via IFEO Debugger BEFORE target_exe starts executing."""
+    norm = normalize_exe_path(target_exe)
+    rule = store.get_app_rule(norm)
+
+    # Also check if guard isn't paused and rule is actually enabled
+    guard_on = bool(store.get_setting("guard_enabled", True))
+    if not guard_on or rule is None or not rule.enabled:
+        launch_bypassing_ifeo(os.path.abspath(target_exe), extra_args)
+        return 0
+
+    enable_dpi_awareness()
+    root = tk.Tk()
+    root.withdraw()
+
+    dlg = LockPromptDialog(
+        parent=root,
+        store=store,
+        title_label=rule.display_name,
+        subtitle="Blocked before launch — Camera Face ID or password (no Windows Hello PIN).",
+        rate_key=f"app:{rule.key}",
+        verify_password_fn=lambda pw: store.verify_rule_password(rule, pw),
+        allow_face_id=rule.allow_face_id,
+        auto_start_camera=bool(store.get_setting("auto_start_camera", True)),
+        on_reset_password=_make_rule_reset_cb(store, rule),
+        use_shield=True,
+    )
+    method = dlg.wait_modal()
+    root.destroy()
+
+    if not method:
+        store.log_event("cancelled_ifeo", "app", rule.display_name, "")
+        return 1
+
+    store.log_event("unlocked_ifeo", "app", rule.display_name, method)
+    _grant_allow_with_daemon(store, "app", rule.key)
+    launch_bypassing_ifeo(rule.exe_path or os.path.abspath(target_exe), extra_args)
     return 0
 
 
@@ -139,12 +210,15 @@ def _launch_target(kind: str, target: str) -> None:
     else:
         exe = os.path.abspath(target.strip().strip('"'))
         if os.path.isfile(exe):
-            subprocess.Popen(
-                [exe],
-                cwd=str(Path(exe).parent),
-                close_fds=True,
-                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
-            )
+            try:
+                launch_bypassing_ifeo(exe)
+            except Exception:
+                subprocess.Popen(
+                    [exe],
+                    cwd=str(Path(exe).parent),
+                    close_fds=True,
+                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                )
 
 
 class AppLockController:
@@ -212,7 +286,7 @@ class AppLockController:
                 rate_key="master",
                 verify_password_fn=self.store.verify_master_password,
                 allow_face_id=True,
-                auto_start_camera=False,
+                auto_start_camera=bool(self.store.get_setting("auto_start_camera", True)),
                 on_reset_password=self.store.set_master_password,
                 use_shield=False,
             )
@@ -292,9 +366,9 @@ class AppLockController:
 
         title = f"Chrome: {rule.display_name}" if rule.kind == "chrome" else rule.display_name
         subtitle = (
-            f"Profile [{rule.key}] — enter profile password or use Camera Face ID (no Windows Hello PIN)."
+            f"Profile [{rule.key}] — Camera Face ID or password (no Windows Hello PIN)."
             if rule.kind == "chrome"
-            else "Enter app password or use Camera Face ID (no Windows Hello PIN)."
+            else "Camera Face ID or password (no Windows Hello PIN)."
         )
 
         def _done(method: Optional[str]) -> None:
@@ -315,7 +389,7 @@ class AppLockController:
             rate_key=session_id,
             verify_password_fn=lambda pw: self.store.verify_rule_password(rule, pw),
             allow_face_id=rule.allow_face_id,
-            auto_start_camera=False,
+            auto_start_camera=bool(self.store.get_setting("auto_start_camera", True)),
             on_reset_password=_make_rule_reset_cb(self.store, rule),
             on_done=_done,
             use_shield=True,
@@ -367,11 +441,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AppLock Guard for Windows Apps & Chrome Profiles")
     parser.add_argument("--daemon", action="store_true", help="Run silently in system tray")
     parser.add_argument("--launch-chrome", metavar="PROFILE_DIR", help="Pre-launch lock gate for a Chrome profile")
+    parser.add_argument("--launch-chrome-picker", action="store_true", help="Profile picker + lock gate before Chrome starts")
     parser.add_argument("--launch-app", metavar="EXE_PATH", help="Pre-launch lock gate for a Windows app")
+    parser.add_argument("--ifeo-gate", nargs=argparse.REMAINDER, help="Windows IFEO kernel pre-execution gate")
     args = parser.parse_args()
 
     store = ConfigStore()
 
+    if args.ifeo_gate:
+        target = args.ifeo_gate[0]
+        extra = args.ifeo_gate[1:]
+        return _run_ifeo_gate(store, target, extra)
+    if args.launch_chrome_picker:
+        return _run_chrome_picker_gate(store)
     if args.launch_chrome:
         return _run_prelaunch_gate(store, "chrome", args.launch_chrome)
     if args.launch_app:

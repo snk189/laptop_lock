@@ -44,11 +44,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ipc_secret": None,
     "settings": {
         "camera_index": 0,
+        "auto_start_camera": True,
         "face_threshold": 0.42,
         "require_liveness": True,
         "liveness_mode": "blink_or_turn",  # blink_or_turn | motion | off
         "poll_interval_ms": 50,
-        "process_poll_ms": 20,
+        "process_poll_ms": 15,
         "relock_on_minimize": False,
         "start_with_windows": False,
         "guard_enabled": True,

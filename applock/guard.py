@@ -26,7 +26,11 @@ import win32con
 import win32gui
 import win32process
 
-from .chrome_utils import get_chrome_profile_for_hwnd
+from .chrome_utils import (
+    get_chrome_profile_for_hwnd,
+    get_last_used_chrome_profile,
+    parse_profile_dir_from_command,
+)
 from .config_store import ConfigStore, LockRule, normalize_exe_path
 
 EVENT_SYSTEM_FOREGROUND = 0x0003
@@ -146,6 +150,39 @@ def _resume_pid(pid: int) -> bool:
         _kernel32.CloseHandle(h)
 
 
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wt.USHORT),
+        ("MaximumLength", wt.USHORT),
+        ("Buffer", wt.LPWSTR),
+    ]
+
+
+_ProcessCommandLineInformation = 60
+
+
+def _query_cmdline_fast(pid: int) -> Optional[str]:
+    if _ntdll is None or _kernel32 is None or pid <= 4:
+        return None
+    h = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        sz = wt.ULONG(0)
+        _ntdll.NtQueryInformationProcess(h, _ProcessCommandLineInformation, None, 0, ctypes.byref(sz))
+        if sz.value == 0:
+            return None
+        buf = ctypes.create_string_buffer(sz.value)
+        if _ntdll.NtQueryInformationProcess(h, _ProcessCommandLineInformation, buf, sz.value, ctypes.byref(sz)) != 0:
+            return None
+        us = ctypes.cast(buf, ctypes.POINTER(_UNICODE_STRING)).contents
+        return us.Buffer[:us.Length // 2] if us.Buffer else ""
+    except Exception:
+        return None
+    finally:
+        _kernel32.CloseHandle(h)
+
+
 def _query_exe_fast(pid: int) -> Optional[str]:
     if _kernel32 is None or pid <= 4:
         return None
@@ -259,6 +296,28 @@ class AppLockGuard:
         self._terminating_pids: dict[int, float] = {}
         # Pid -> (exe_path, norm_exe, expiry)
         self._pid_cache: dict[int, tuple[str, str, float]] = {}
+        # Already-running Chrome browser PIDs (never suspend an active browser host serving unlocked profiles)
+        self._known_chrome_browser_pids: set[int] = set()
+        self._seed_existing_chrome_pids()
+
+    def _seed_existing_chrome_pids(self) -> None:
+        if _kernel32 is None:
+            return
+        snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == -1 or not snap:
+            return
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            ok = _kernel32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if pe.szExeFile.lower() == "chrome.exe":
+                    cmd = _query_cmdline_fast(int(pe.th32ProcessID))
+                    if cmd and "--type=" not in cmd.lower():
+                        self._known_chrome_browser_pids.add(int(pe.th32ProcessID))
+                ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            _kernel32.CloseHandle(snap)
 
     def _refresh_rule_cache(self) -> None:
         chrome = {r.key: r for r in self.store.list_chrome_rules() if r.enabled}
@@ -349,10 +408,12 @@ class AppLockGuard:
             susp_pids = set(pend.suspended_pids)
             rule = pend.rule
             if rule.kind == "chrome":
-                self._unlocked_chrome[session_id] = hwnds
+                if hwnds:
+                    self._unlocked_chrome[session_id] = hwnds
+                self._allow_tickets[session_id] = time.monotonic() + 12.0
             else:
                 self._unlocked_apps[session_id] = {"hwnds": hwnds, "pids": all_pids}
-            self._allow_tickets[session_id] = time.monotonic() + 8.0
+                self._allow_tickets[session_id] = time.monotonic() + 8.0
 
         for pid in susp_pids:
             _resume_pid(pid)
@@ -387,12 +448,12 @@ class AppLockGuard:
                 self._terminating_pids[p] = now + 4.0
 
         if rule.kind == "app" and pids:
-            # Terminate immediately (even while suspended, or resume+terminate)
             for pid in pids:
                 self._kill_pid_fast(pid)
         else:
+            # Close any Chrome windows for this locked profile AND kill any suspended launcher-only Chrome PIDs
             for pid in susp:
-                _resume_pid(pid)
+                self._kill_pid_fast(pid)
             for hwnd in hwnds:
                 if win32gui.IsWindow(hwnd):
                     try:
@@ -453,21 +514,26 @@ class AppLockGuard:
             self._pid_cache = {k: v for k, v in self._pid_cache.items() if v[2] > now}
         return exe, norm
 
-    # --- 20ms Process-Creation Blocker (prevents 1s app flash!) ---
+    # --- 15ms Process-Creation Blocker (prevents app & Chrome launcher flash!) ---
     def _scan_processes(self) -> None:
         if _kernel32 is None:
             return
         with self._lock:
-            if not self._enabled or not self._app_rules:
+            if not self._enabled or (not self._app_rules and not self._chrome_rules):
                 return
             app_rules = dict(self._app_rules)
+            chrome_rules = dict(self._chrome_rules)
             basenames = set(self._app_basenames)
+            known_chrome = set(self._known_chrome_browser_pids)
 
         snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if snap == -1 or not snap:
             return
 
-        matches: list[tuple[int, str, LockRule]] = []
+        app_matches: list[tuple[int, str, LockRule]] = []
+        chrome_launches: list[tuple[int, LockRule]] = []
+        seen_chrome_pids: set[int] = set()
+
         try:
             pe = _PROCESSENTRY32W()
             pe.dwSize = ctypes.sizeof(pe)
@@ -476,23 +542,41 @@ class AppLockGuard:
                 pid = int(pe.th32ProcessID)
                 if pid > 4 and pid != self._own_pid:
                     base = pe.szExeFile.lower()
-                    if base in basenames and base not in PROTECTED_EXE_NAMES:
+                    if base == "chrome.exe" and chrome_rules:
+                        if pid not in known_chrome:
+                            cmd = _query_cmdline_fast(pid) or ""
+                            if "--type=" not in cmd.lower():
+                                seen_chrome_pids.add(pid)
+                                pdir = parse_profile_dir_from_command(cmd) or get_last_used_chrome_profile()
+                                if pdir and pdir in chrome_rules:
+                                    chrome_launches.append((pid, chrome_rules[pdir]))
+                                else:
+                                    # Not targeting a locked profile -> remember as known browser pid
+                                    with self._lock:
+                                        self._known_chrome_browser_pids.add(pid)
+                        else:
+                            seen_chrome_pids.add(pid)
+                    elif base in basenames and base not in PROTECTED_EXE_NAMES:
                         exe, norm = self._get_exe_cached(pid)
                         rule = app_rules.get(norm)
                         if rule and rule.enabled:
-                            matches.append((pid, norm, rule))
+                            app_matches.append((pid, norm, rule))
                 ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
         finally:
             _kernel32.CloseHandle(snap)
 
-        if not matches:
+        # Prune exited Chrome browser pids
+        with self._lock:
+            self._known_chrome_browser_pids &= seen_chrome_pids
+
+        if not app_matches and not chrome_launches:
             return
 
         now = time.monotonic()
         prompts_to_fire: list[tuple[LockRule, str]] = []
 
         with self._lock:
-            for pid, norm, rule in matches:
+            for pid, norm, rule in app_matches:
                 term_until = self._terminating_pids.get(pid, 0.0)
                 if term_until > now:
                     continue
@@ -522,6 +606,36 @@ class AppLockGuard:
                     if _suspend_pid(pid):
                         pend.suspended_pids.add(pid)
 
+            for pid, rule in chrome_launches:
+                term_until = self._terminating_pids.get(pid, 0.0)
+                if term_until > now:
+                    continue
+                self._terminating_pids.pop(pid, None)
+
+                sid = f"chrome:{rule.key}"
+                if sid in self._unlocked_chrome:
+                    self._known_chrome_browser_pids.add(pid)
+                    continue
+
+                ticket_exp = self._allow_tickets.get(sid, 0.0)
+                if ticket_exp > now:
+                    self._known_chrome_browser_pids.add(pid)
+                    continue
+                elif ticket_exp > 0.0:
+                    self._allow_tickets.pop(sid, None)
+
+                pend = self._pending.get(sid)
+                if pend is None:
+                    pend = PendingLock(session_id=sid, rule=rule)
+                    self._pending[sid] = pend
+                    prompts_to_fire.append((rule, sid))
+
+                pend.pids.add(pid)
+                if pid not in pend.suspended_pids:
+                    if _suspend_pid(pid):
+                        pend.suspended_pids.add(pid)
+                self._known_chrome_browser_pids.add(pid)
+
         for rule, sid in prompts_to_fire:
             self.store.log_event("blocked", rule.kind, rule.display_name, "awaiting_auth")
             try:
@@ -536,7 +650,7 @@ class AppLockGuard:
                     self._scan_processes()
             except Exception:
                 pass
-            interval_ms = max(15, min(100, int(self.store.get_setting("process_poll_ms", 20))))
+            interval_ms = max(12, min(100, int(self.store.get_setting("process_poll_ms", 15))))
             time.sleep(interval_ms / 1000.0)
 
     # --- Window / Chrome-Profile Blocker ---

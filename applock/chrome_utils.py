@@ -48,6 +48,19 @@ def chrome_user_data_dir() -> Path:
     return Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "User Data"
 
 
+def get_last_used_chrome_profile() -> Optional[str]:
+    """Return Chrome's last_used profile folder from Local State (e.g. 'Default' or 'Profile 11')."""
+    local_state = chrome_user_data_dir() / "Local State"
+    if not local_state.is_file():
+        return None
+    try:
+        data = json.loads(local_state.read_text(encoding="utf-8"))
+        val = data.get("profile", {}).get("last_used")
+        return str(val) if val else None
+    except Exception:
+        return None
+
+
 def discover_chrome_profiles() -> list[ChromeProfileInfo]:
     """Read Chrome's Local State to enumerate all Chrome profiles (no cookies/tabs/passwords touched)."""
     local_state = chrome_user_data_dir() / "Local State"

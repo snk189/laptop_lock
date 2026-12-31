@@ -32,6 +32,12 @@ from .face_auth import (
     open_camera,
 )
 from .guard import PROTECTED_EXE_NAMES
+from .ifeo import (
+    IFEO_BLOCKLIST,
+    apply_ifeo_changes_elevated,
+    is_ifeo_enabled_for_exe,
+    list_active_ifeo_hooks,
+)
 from .shortcuts import (
     create_app_gate_shortcut,
     create_chrome_gate_shortcut,
@@ -1244,6 +1250,63 @@ class RunningAppPicker:
         self.win.destroy()
 
 
+class ChromeProfileGateDialog:
+    """Shown BEFORE Chrome starts executing when a wrapped generic Chrome shortcut is clicked."""
+
+    def __init__(self, parent: tk.Misc, store: ConfigStore):
+        self.store = store
+        self.selected_profile_dir: Optional[str] = None
+        self.win = tk.Toplevel(parent)
+        self.win.title("AppLock Guard — Choose Chrome Profile")
+        self.win.configure(bg=BG)
+        _apply_ttk_theme(self.win)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        brow = tk.Frame(card, bg=SURFACE)
+        brow.pack(side="bottom", fill="x", padx=16, pady=(8, 14))
+        _btn(brow, "Cancel", self.win.destroy, bg=SURFACE_ALT, hover="#283548").pack(side="left")
+        _btn(brow, "Open Selected Profile", self._choose, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="right")
+
+        tk.Label(card, text="Choose Chrome Profile to Open", bg=SURFACE, fg=TEXT, font=(FONT, 13, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        tk.Label(card, text="Chrome has not started yet. Locked profiles will ask for Face ID / Password first.", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=16, pady=(0, 10))
+
+        cols = ("name", "dir", "status")
+        self._tree = ttk.Treeview(card, columns=cols, show="headings", height=10)
+        self._tree.heading("name", text="Profile")
+        self._tree.heading("dir", text="Folder")
+        self._tree.heading("status", text="Status")
+        self._tree.column("name", width=240)
+        self._tree.column("dir", width=110)
+        self._tree.column("status", width=110)
+        self._tree.pack(fill="both", expand=True, padx=16, pady=(0, 6))
+        self._tree.bind("<Double-1>", lambda _e: self._choose())
+
+        rules = {r.key: r for r in store.list_chrome_rules()}
+        profiles = discover_chrome_profiles()
+        for p in profiles:
+            r = rules.get(p.profile_dir)
+            st = "LOCKED" if (r and r.enabled) else "Not Locked"
+            self._tree.insert("", "end", iid=p.profile_dir, values=(p.label, p.profile_dir, st))
+        if profiles:
+            self._tree.selection_set(profiles[0].profile_dir)
+            self._tree.focus(profiles[0].profile_dir)
+
+        _bind_submit(self.win, self._choose, (self._tree,))
+        _autosize_and_center(self.win, 520, 420)
+        self.win.after(40, lambda: _force_foreground_focus(self.win, self._tree))
+        self.win.grab_set()
+        parent.wait_window(self.win)
+
+    def _choose(self) -> None:
+        sel = self._tree.selection()
+        if not sel:
+            return
+        self.selected_profile_dir = str(sel[0])
+        self.win.destroy()
+
+
 # ---------------------------------------------------------------------------
 # Main Dashboard Window
 # ---------------------------------------------------------------------------
@@ -1455,6 +1518,20 @@ class DashboardWindow:
             font=(FONT, 9),
         ).pack(anchor="w", padx=14, pady=2)
 
+        self._auto_cam_var = tk.BooleanVar(value=bool(self.store.get_setting("auto_start_camera", True)))
+        tk.Checkbutton(
+            scard,
+            text="Automatically open Camera Face ID in background on every lock prompt",
+            variable=self._auto_cam_var,
+            command=lambda: self.store.update_settings({"auto_start_camera": bool(self._auto_cam_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
         self._autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         tk.Checkbutton(
             scard,
@@ -1473,10 +1550,15 @@ class DashboardWindow:
         self._sec_q_lbl.pack(anchor="w", padx=16, pady=(0, 8))
 
         brow = tk.Frame(scard, bg=SURFACE)
-        brow.pack(fill="x", padx=16, pady=(0, 12))
-        _btn(brow, "Change Master Password", self._change_master_password, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 8))
-        _btn(brow, "Set / Edit Security Question", self._edit_security_question, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 8))
+        brow.pack(fill="x", padx=16, pady=(0, 10))
+        _btn(brow, "Change Master Password", self._change_master_password, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
+        _btn(brow, "Set / Edit Security Question", self._edit_security_question, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
         _btn(brow, "Restore Wrapped Shortcuts", self._restore_shortcuts, bg=SURFACE_ALT, hover="#283548").pack(side="left")
+
+        brow2 = tk.Frame(scard, bg=SURFACE)
+        brow2.pack(fill="x", padx=16, pady=(0, 12))
+        _btn(brow2, "Enable OS Kernel Pre-Launch Lock (IFEO - Admin)", self._enable_ifeo_all, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 8))
+        _btn(brow2, "Remove All OS Kernel Hooks", self._disable_ifeo_all, bg=DANGER, hover="#dc2626").pack(side="left")
 
         ncard = tk.Frame(container, bg="#172033", highlightthickness=1, highlightbackground=BORDER)
         ncard.pack(fill="x")
@@ -1789,6 +1871,47 @@ class DashboardWindow:
     def _restore_shortcuts(self) -> None:
         n = restore_all_patched_shortcuts(self.store)
         messagebox.showinfo("Shortcuts Restored", f"Restored {n} original shortcut(s).", parent=self.win)
+
+    def _enable_ifeo_all(self) -> None:
+        exes = [
+            os.path.basename(r.exe_path or r.key).lower()
+            for r in self.store.list_app_rules()
+            if r.enabled and os.path.basename(r.exe_path or r.key).lower() not in IFEO_BLOCKLIST
+        ]
+        if not exes:
+            messagebox.showinfo(
+                "No Eligible Apps",
+                "Lock at least one standalone app (.exe) under the Apps tab first.\n"
+                "(Note: Chrome uses Taskbar/Shortcut Gate + 15ms launcher suspend instead of IFEO so tabs never break.)",
+                parent=self.win,
+            )
+            return
+        if not messagebox.askyesno(
+            "Enable OS Kernel Lock (IFEO)",
+            f"Windows will block {len(exes)} app(s) at kernel launch BEFORE they start executing:\n"
+            f"{', '.join(exes)}\n\n"
+            "Requires Administrator UAC approval. Always click 'Remove All OS Kernel Hooks' before deleting AppLock.",
+            parent=self.win,
+        ):
+            return
+        ok = apply_ifeo_changes_elevated(exes, [], self.app_entry)
+        if ok:
+            self.store.log_event("ifeo_enabled", "system", ", ".join(exes), "admin_uac")
+            messagebox.showinfo("OS Kernel Lock Enabled", f"Kernel pre-launch lock active for: {', '.join(exes)}", parent=self.win)
+        else:
+            messagebox.showwarning("Cancelled", "Administrator permission was cancelled or failed.", parent=self.win)
+
+    def _disable_ifeo_all(self) -> None:
+        active = list_active_ifeo_hooks(self.app_entry)
+        if not active:
+            messagebox.showinfo("No Hooks Active", "No AppLock OS Kernel (IFEO) hooks are currently installed.", parent=self.win)
+            return
+        ok = apply_ifeo_changes_elevated([], active, self.app_entry)
+        if ok:
+            self.store.log_event("ifeo_disabled", "system", ", ".join(active), "admin_uac")
+            messagebox.showinfo("OS Kernel Hooks Removed", f"Removed hooks for: {', '.join(active)}", parent=self.win)
+        else:
+            messagebox.showwarning("Cancelled", "Administrator permission was cancelled.", parent=self.win)
 
     def _clear_log(self) -> None:
         self.store.clear_audit_log()

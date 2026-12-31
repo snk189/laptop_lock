@@ -1,6 +1,7 @@
-"""Create and restore pre-launch gate shortcuts for Chrome profiles and Windows apps.
+"""Create and restore pre-launch gate shortcuts for Chrome profiles, Taskbar Chrome, and Windows apps.
 
-Clicking a gate shortcut opens AppLock BEFORE Chrome or the app even launches.
+Clicking a wrapped shortcut (Desktop, Start Menu, or Taskbar Pinned) launches AppLock
+BEFORE Chrome or the target app even starts executing.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from .chrome_utils import find_chrome_exe, chrome_user_data_dir, parse_profile_dir_from_command
+from .chrome_utils import chrome_user_data_dir, find_chrome_exe, parse_profile_dir_from_command
 from .config_store import ConfigStore, normalize_exe_path
 
 
@@ -35,6 +36,15 @@ def _desktop_dir() -> Path:
         except Exception:
             pass
     return Path.home() / "Desktop"
+
+
+def _user_shortcut_roots() -> list[Path]:
+    appdata = Path(os.environ.get("APPDATA", ""))
+    return [
+        appdata / r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar",
+        _desktop_dir(),
+        appdata / r"Microsoft\Windows\Start Menu\Programs",
+    ]
 
 
 def _create_lnk(
@@ -119,23 +129,17 @@ def create_app_gate_shortcut(
 
 
 def patch_existing_chrome_shortcuts(store: ConfigStore, app_entry: Path) -> list[str]:
-    """Wrap existing Desktop/Start Menu Chrome profile shortcuts so they launch through AppLock.
-
-    Originals are backed up in DPAPI-encrypted config and can be restored anytime.
-    """
+    """Wrap Taskbar, Desktop, and Start Menu Chrome shortcuts so AppLock runs BEFORE Chrome."""
     locked_dirs = {r.key for r in store.list_chrome_rules() if r.enabled}
     if not locked_dirs:
         return []
 
-    search_roots = [
-        _desktop_dir(),
-        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
-    ]
     patched: list[str] = []
     pw = _pythonw_exe()
     backups = store.get_shortcut_backups()
+    chrome_exe = find_chrome_exe() or ""
 
-    for root in search_roots:
+    for root in _user_shortcut_roots():
         if not root.is_dir():
             continue
         for lnk in root.rglob("*.lnk"):
@@ -148,39 +152,41 @@ def patch_existing_chrome_shortcuts(store: ConfigStore, app_entry: Path) -> list
             target = info["target"].lower()
             if not target.endswith("chrome.exe"):
                 continue
+
             pdir = parse_profile_dir_from_command(info["arguments"])
-            if not pdir:
-                continue
-            if pdir not in locked_dirs:
-                continue
+            if pdir:
+                if pdir not in locked_dirs:
+                    continue
+                new_args = f'"{app_entry}" --launch-chrome "{pdir}"'
+            else:
+                # Generic Chrome shortcut (e.g. Taskbar Google Chrome.lnk): show profile picker gate BEFORE Chrome launches!
+                new_args = f'"{app_entry}" --launch-chrome-picker'
+
             store.save_shortcut_backup(lnk_str, info)
+            icon = info["icon"] or (f"{chrome_exe},0" if chrome_exe else "")
             _create_lnk(
                 lnk_path=lnk,
                 target_exe=pw,
-                arguments=f'"{app_entry}" --launch-chrome "{pdir}"',
+                arguments=new_args,
                 working_dir=str(app_entry.parent),
-                icon_location=info["icon"],
-                description=info["description"] or f"AppLock Guard - {pdir}",
+                icon_location=icon,
+                description=info["description"] or "AppLock Guard - Google Chrome",
             )
             patched.append(lnk_str)
     return patched
 
 
 def patch_existing_app_shortcuts(store: ConfigStore, app_entry: Path) -> list[str]:
-    """Wrap existing Desktop/Start Menu shortcuts pointing to locked .exe apps."""
+    """Wrap Taskbar, Desktop, and Start Menu shortcuts pointing to locked .exe apps."""
     locked_apps = {r.key: r for r in store.list_app_rules() if r.enabled}
     if not locked_apps:
         return []
 
-    search_roots = [
-        _desktop_dir(),
-        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
-    ]
     patched: list[str] = []
     pw = _pythonw_exe()
     backups = store.get_shortcut_backups()
 
-    for root in search_roots:
+    for root in _user_shortcut_roots():
         if not root.is_dir():
             continue
         for lnk in root.rglob("*.lnk"):

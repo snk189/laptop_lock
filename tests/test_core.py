@@ -14,8 +14,10 @@ sys.path.insert(0, str(ROOT))
 
 from applock.chrome_utils import (
     discover_chrome_profiles,
+    get_last_used_chrome_profile,
     parse_profile_dir_from_command,
 )
+from applock.ifeo import IFEO_BLOCKLIST, build_ifeo_debugger_cmd, launch_bypassing_ifeo
 from applock.config_store import (
     ConfigStore,
     dpapi_decrypt,
@@ -103,6 +105,16 @@ class TestAppLockCore(unittest.TestCase):
         )
         profiles = discover_chrome_profiles()
         self.assertGreater(len(profiles), 0)
+        last_used = get_last_used_chrome_profile()
+        self.assertIsNotNone(last_used)
+
+    def test_ifeo_safety_and_bypass_launch(self) -> None:
+        self.assertIn("chrome.exe", IFEO_BLOCKLIST)
+        self.assertIn("explorer.exe", IFEO_BLOCKLIST)
+        cmd = build_ifeo_debugger_cmd(ROOT / "app_lock.py")
+        self.assertIn("--ifeo-gate", cmd)
+        pid = launch_bypassing_ifeo(r"C:\Windows\System32\cmd.exe", ["/c", "exit", "0"])
+        self.assertGreater(pid, 0)
 
     def test_face_models_load(self) -> None:
         ok, msg = models_available()

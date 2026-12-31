@@ -27,12 +27,16 @@ Double-click **`start_applock.vbs`** (windowless), or run:
 ```powershell
 python app_lock.py
 ```
-1. On first launch, set your **Master Password** (protects AppLock settings, pausing, and exiting).
-2. Optionally enroll your **Camera Face ID** (6 live poses — no photos saved).
-3. In **Chrome Profiles**, select each profile you want locked and set its own password.
-4. Click **Create Desktop Shortcut** or **Wrap Existing Chrome Shortcuts** so clicking them asks for your lock **before** Chrome starts.
-5. In **Apps**, click **+ Lock App (.exe)** or **Pick Running App...** to lock any Windows app.
-6. Enable **Start AppLock Guard automatically when Windows starts** under **Face ID & Security** so protection is active after every reboot.
+1. On first launch, set your **Master Password** + **Security Reset Question**, and enroll your **Camera Face ID**.
+2. In **Chrome Profiles**, lock the profiles you want (each with its own password) and click **Wrap Chrome Shortcuts** — this wraps your **Taskbar, Desktop, and Start Menu** Chrome shortcuts so clicking Chrome opens AppLock's gate **before `chrome.exe` even starts executing**!
+3. In **Apps**, add any `.exe`. Optionally open **Face ID & Security → Enable OS Kernel Pre-Launch Lock (IFEO - Admin)** so Windows blocks those `.exe` apps at the kernel level before a single instruction runs.
+4. By default, **Camera Face ID starts automatically in the background** whenever a lock prompt opens — if your face matches, it unlocks hands-free; otherwise the password box is ready immediately.
+5. Enable **Start AppLock Guard automatically when Windows starts** under **Face ID & Security**.
+
+## Sharing with Someone Else
+Sending **only** `start_applock.vbs` is **not enough** — `start_applock.vbs` is just a 4-line launcher for `app_lock.py`. To share AppLock Guard with another Windows PC:
+1. Zip and send the **entire `ll` folder** (including `app_lock.py`, `applock/`, `models/`, `requirements.txt`, `install_dependencies.bat`, and `start_applock.vbs`).
+2. On the new PC (with Python 3 installed), run **`install_dependencies.bat`** once, then double-click **`start_applock.vbs`**. (Passwords and face data stay local to each PC's Windows account via DPAPI.)
 
 ## Honest Security Note
 AppLock Guard is a user-mode Windows application. It blocks casual and everyday access cleanly, including per-profile Chrome switching, without storing raw photos or plaintext passwords. However, a technically knowledgeable user with Task Manager or terminal access could kill the background guard process; for OS-level isolation, separate Windows user accounts are required.
