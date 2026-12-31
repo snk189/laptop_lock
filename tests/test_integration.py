@@ -703,7 +703,13 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertFalse(self.store.is_camera_blocked(evt1.app_key))
 
         # Test 2-stage CameraPermissionDialog:
-        # Stage 1 hides Allow/Deny/Deny Always until Enter verifies password -> Stage 2 reveals all 3 and waits!
+        # 1) Password path: Stage 1 hides Allow/Deny/Deny Always until <Return> verifies -> Stage 2 waits
+        # 2) Face ID path: mocked camera + LivenessTracker verifies Face ID -> Stage 2 reveals buttons & waits!
+        import numpy as np
+        from unittest.mock import patch
+        import applock.ui as ui_mod
+        from applock.face_auth import FaceObservation
+
         root = tk.Tk()
         root.withdraw()
         try:
@@ -726,6 +732,60 @@ class TestIntegrationPipeline(unittest.TestCase):
             self.assertFalse(self._cam_stage1_action_packed)
             self.assertEqual(self._cam_stage2_btns, ["Allow", "Deny", "Deny Always"])
             self.assertEqual(self._cam_dlg_result, "deny_always")
+
+            # Now test Face ID auto-unlock inside CameraPermissionDialog (no NameError, must wait at Stage 2!)
+            vec = np.ones(128, dtype=np.float32)
+            vec /= float(np.linalg.norm(vec))
+            self.store.set_face_embeddings([vec.tolist()])
+            self.store.update_settings({"require_liveness": False, "liveness_mode": "off"})
+            fake_frame = np.full((120, 160, 3), 120, dtype=np.uint8)
+
+            class _FakeCap:
+                def read(self):
+                    return True, fake_frame.copy()
+                def release(self):
+                    pass
+
+            class _FakeEngine:
+                def observe(self, fr, compute_embedding=True):
+                    return FaceObservation(True, (10, 10, 80, 80), 0.99, [], vec)
+                def match_embeddings(self, emb, gal, threshold=0.42):
+                    return True, 0.99
+
+            self._cam_face_stage2_btns = []
+            self._cam_face_result = None
+            with (
+                patch.object(ui_mod, "open_camera_with_frame", return_value=(_FakeCap(), fake_frame)),
+                patch.object(ui_mod, "get_face_engine", return_value=_FakeEngine()),
+            ):
+                def _pick_allow():
+                    for w in root.winfo_children():
+                        if isinstance(w, tk.Toplevel):
+                            found = {}
+                            def _walk(wid):
+                                for ch in wid.winfo_children():
+                                    if isinstance(ch, tk.Button) and ch.winfo_ismapped():
+                                        found[ch.cget("text")] = ch
+                                    _walk(ch)
+                            _walk(w)
+                            if "Allow" in found:
+                                self._cam_face_stage2_btns = [t for t in ("Allow", "Deny", "Deny Always") if t in found]
+                                found["Allow"].invoke()
+                                return
+                    root.after(80, _pick_allow)
+
+                root.after(150, _pick_allow)
+                dlg2 = CameraPermissionDialog(
+                    parent=root,
+                    store=self.store,
+                    app_name="Windows Camera",
+                    app_detail="Microsoft.WindowsCamera",
+                    rate_key="cam:face",
+                    auto_start_camera=True,
+                )
+                self._cam_face_result = dlg2.decision
+            self.assertEqual(self._cam_face_stage2_btns, ["Allow", "Deny", "Deny Always"])
+            self.assertEqual(self._cam_face_result, "allow_session")
         finally:
             root.destroy()
 

@@ -1828,31 +1828,50 @@ class CameraPermissionDialog:
                 except Exception:
                     pass
                 return
-            matcher = FaceMatcher(threshold=threshold, liveness_mode=live_mode, consecutive_matches=2)
+            if first_frame is not None:
+                try:
+                    self._cam_queue.put_nowait(("frame", first_frame, None, "Scanning face..."))
+                except Exception:
+                    pass
+            tracker = LivenessTracker(mode=live_mode)
             start_ts = time.monotonic()
             try:
                 frame = first_frame
-                while not self._cam_stop.is_set() and (time.monotonic() - start_ts) < 12.0:
+                while not self._cam_stop.is_set() and (time.monotonic() - start_ts) < 15.0:
                     if frame is None:
                         ok, frame = cap.read()
                         if not ok or frame is None:
                             time.sleep(0.02)
                             continue
-                    obs, status, sim, matched = matcher.process_frame(engine, frame, gallery)
+                    obs = engine.observe(frame, compute_embedding=True)
+                    is_match, sim = (False, 0.0)
+                    if obs.detected and obs.embedding is not None:
+                        is_match, sim = engine.match_embeddings(obs.embedding, gallery, threshold=threshold)
+                    verified, status = tracker.update(frame, obs, is_match)
                     try:
                         while self._cam_queue.full():
                             self._cam_queue.get_nowait()
-                        self._cam_queue.put_nowait(("frame", frame.copy(), obs, status))
+                        self._cam_queue.put_nowait(("frame", frame, obs, status))
                     except Exception:
                         pass
                     frame = None
-                    if matched:
+                    if verified:
                         try:
                             self._cam_queue.put_nowait(("verified", sim))
                         except Exception:
                             pass
                         return
                     time.sleep(0.015)
+                if not self._cam_stop.is_set():
+                    try:
+                        self._cam_queue.put_nowait(("busy", "Face ID timed out — enter Master Password to unlock options."))
+                    except Exception:
+                        pass
+            except Exception as exc:
+                try:
+                    self._cam_queue.put_nowait(("busy", f"Camera unavailable ({exc}) — enter Master Password."))
+                except Exception:
+                    pass
             finally:
                 try:
                     cap.release()
