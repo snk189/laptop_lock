@@ -262,7 +262,9 @@ class AppLockController:
     def _handle_ipc(self, payload: dict) -> dict:
         cmd = str(payload.get("cmd", ""))
         if cmd == "ping":
-            return {"ok": True, "enabled": self.guard.is_enabled}
+            snap = self.guard.debug_snapshot()
+            snap["ok"] = True
+            return snap
         if cmd == "allow":
             kind = str(payload.get("kind", ""))
             key = str(payload.get("key", ""))

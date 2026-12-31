@@ -325,14 +325,21 @@ class AppLockGuard:
         self._seed_existing_chrome_sessions()
 
     def _seed_existing_chrome_sessions(self) -> None:
-        """Keep already-open Chrome profile windows uninterrupted on guard startup;
-        reopening after close or clicking Lock All Open Now will still require password/Face ID."""
+        """Keep already-open Google Chrome profile windows uninterrupted on guard startup;
+        strictly ignores non-Chrome Chromium browsers like Comet/Edge."""
         if os.name != "nt" or not self._chrome_rules:
             return
         known = set(self._chrome_rules.keys())
 
         def _cb(hwnd, _):
             if _is_chrome_widget_hwnd(hwnd) and _is_real_toplevel_window(hwnd, is_chrome=True):
+                try:
+                    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    exe_path, _ = self._get_exe_cached(pid)
+                    if not exe_path or os.path.basename(exe_path).lower() != "chrome.exe":
+                        return True
+                except Exception:
+                    return True
                 pdir = get_chrome_profile_for_hwnd(hwnd, known)
                 if pdir and pdir in self._chrome_rules:
                     sid = f"chrome:{pdir}"
@@ -391,6 +398,21 @@ class AppLockGuard:
             if kind == "chrome":
                 return sid in self._unlocked_chrome
             return sid in self._unlocked_apps
+
+    def debug_snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "enabled": self._enabled,
+                "strict_background_guard": bool(self.store.get_setting("strict_background_guard", True)),
+                "relock_on_minimize": bool(self.store.get_setting("relock_on_minimize", False)),
+                "unlocked_chrome": {k: len(v) for k, v in self._unlocked_chrome.items()},
+                "unlocked_apps": {k: len(v.get("hwnds", set())) for k, v in self._unlocked_apps.items()},
+                "pending": list(self._pending.keys()),
+                "resting": len(self._locked_resting_hwnds),
+                "poll_alive": bool(self._poll_thread and self._poll_thread.is_alive()),
+                "proc_alive": bool(self._proc_thread and self._proc_thread.is_alive()),
+                "hook_alive": bool(self._hook_thread and self._hook_thread.is_alive()),
+            }
 
     def grant_allow_ticket(self, kind: str, key: str, ttl_seconds: float = 20.0) -> None:
         norm = normalize_exe_path(key) if kind == "app" else key

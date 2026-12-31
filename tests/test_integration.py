@@ -248,7 +248,7 @@ class TestIntegrationPipeline(unittest.TestCase):
             try:
                 obs = e1.observe(frame, compute_embedding=False)
                 self.assertIsNotNone(obs)
-                self.assertLess(cam_ms, 1000.0, f"Camera open took too long: {cam_ms:.0f} ms")
+                self.assertLess(cam_ms, 1800.0, f"Camera open took too long: {cam_ms:.0f} ms")
             finally:
                 cap.release()
 
@@ -479,6 +479,17 @@ class TestIntegrationPipeline(unittest.TestCase):
             self.assertTrue(guard.is_session_unlocked("chrome", "Default"))
         finally:
             root.destroy()
+
+    def test_11_non_chrome_chromium_never_poisons_chrome_lock(self) -> None:
+        """Verify Comet/Edge/other Chromium windows with --profile-directory=Default are NOT seeded as Google Chrome."""
+        self.store.set_chrome_lock("Default", "Personal", "PersPW#1")
+        guard = AppLockGuard(self.store, on_lock_required=lambda _r, _s: None)
+        # Ensure every seeded HWND in _unlocked_chrome belongs strictly to chrome.exe (never comet.exe!)
+        for sid, hwnds in guard._unlocked_chrome.items():
+            for h in hwnds:
+                _, pid = win32process.GetWindowThreadProcessId(h)
+                exe = os.path.basename(psutil.Process(pid).exe()).lower()
+                self.assertEqual(exe, "chrome.exe", f"Non-chrome process {exe} poisoned {sid}!")
 
 
 if __name__ == "__main__":

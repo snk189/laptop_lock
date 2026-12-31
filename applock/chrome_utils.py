@@ -212,19 +212,27 @@ def get_window_app_user_model_props(hwnd: int) -> dict[str, str]:
 
 
 def get_chrome_profile_for_hwnd(hwnd: int, known_profiles: Optional[set[str]] = None) -> Optional[str]:
-    """Determine the exact Chrome profile directory (e.g. 'Default', 'Profile 12') for a Chrome window."""
+    """Determine the exact Google Chrome profile directory (e.g. 'Default', 'Profile 12').
+
+    Rejects other Chromium browsers (e.g. Comet, Edge, Brave) that also use Chrome_WidgetWin_1.
+    """
     props = get_window_app_user_model_props(hwnd)
     cmd = props.get("relaunch_command", "")
-    pdir = parse_profile_dir_from_command(cmd)
-    if pdir:
-        return pdir
-
     aumid = props.get("aumid", "")
+
+    if cmd:
+        # Must actually launch chrome.exe (not comet.exe / msedge.exe / brave.exe)
+        exe_part = cmd.strip().lstrip('"').split('"', 1)[0].split(" ", 1)[0].lower()
+        if not exe_part.endswith("chrome.exe"):
+            return None
+        pdir = parse_profile_dir_from_command(cmd)
+        if pdir:
+            return pdir
+
     if aumid == "Chrome":
         return "Default"
     if aumid.startswith("Chrome.UserData."):
         suffix = aumid[len("Chrome.UserData."):]
-        # Chrome strips spaces in AUMID (e.g., "Profile 12" -> "Profile12")
         if known_profiles:
             for kp in known_profiles:
                 if kp.replace(" ", "") == suffix or kp == suffix:
