@@ -210,7 +210,8 @@ def _is_frameserver_running() -> bool:
 
 def _is_browser_capture_cmd(cmd: str) -> bool:
     low = (cmd or "").lower()
-    return "video_capture" in low or ("--type=utility" in low and "capture" in low)
+    # Match only the dedicated VideoCaptureService utility process, NEVER renderers (--video-capture-...) or AudioService
+    return "--type=utility" in low and "video_capture" in low
 
 
 def scan_active_browser_camera_consumers(
@@ -266,8 +267,7 @@ def scan_active_browser_camera_consumers(
             prev = prev_ctx.get(pid)
             prev_ctx[pid] = total_ctx
             delta = (total_ctx - prev) if prev is not None else 0
-            newly_spawned = (prev is None) and ((time.time() - proc.create_time()) < 2.5)
-            if delta >= 4 or newly_spawned:
+            if prev is not None and delta >= 6:
                 exe = proc.exe() or _query_exe_fast(pid) or _name
                 app_key = normalize_exe_path(exe)
                 label = _friendly_camera_name(app_key, exe, False)
