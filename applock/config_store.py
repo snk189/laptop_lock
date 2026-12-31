@@ -63,11 +63,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "intruder_delay_seconds": 5.0,
         "hide_tray_icon": False,
         "watchdog_enabled": True,
+        "lock_on_breakin_threshold": 5,
+        "shutdown_on_critical_breach": True,
+        "critical_breach_threshold": 10,
+        "high_priority_mode": True,
     },
     # Encoded SFace 128-d L2-normalized embeddings (no raw photos stored)
     "face_embeddings": [],
     # Encrypted intruder alert metadata (images stored as AES-256-GCM .enc blobs)
     "intruder_alerts": [],
+    # Encrypted security breach escalation history (shown immediately on next boot/startup)
+    "breach_alerts": [],
     # Trusted camera apps (normalized exe paths or UWP package ids allowed without asking)
     "camera_trusted_apps": [],
     # profile_dir -> {display_name, password_hash, enabled, allow_face_id, allow_master_fallback}
@@ -592,7 +598,7 @@ class ConfigStore:
             self.save()
             return n
 
-    # --- Verification + rate limiting ---
+    # --- Verification + rate limiting + intrusion escalation ---
     def check_cooldown(self, key: str) -> float:
         with self._lock:
             _, locked_until = self._fail_state.get(key, (0, 0.0))
@@ -602,9 +608,11 @@ class ConfigStore:
         with self._lock:
             if success:
                 self._fail_state.pop(key, None)
+                self._session_fail_total = 0
                 return 0.0
             fails, _ = self._fail_state.get(key, (0, 0.0))
             fails += 1
+            self._session_fail_total = getattr(self, "_session_fail_total", 0) + 1
             max_fails = int(self._data["settings"].get("max_failed_attempts", 5))
             cooldown = 0.0
             if fails >= max_fails:
@@ -612,6 +620,52 @@ class ConfigStore:
                 cooldown = float(min(60, 5 * (2 ** min(step, 4))))
             self._fail_state[key] = (fails, time.monotonic() + cooldown)
             return cooldown
+
+    def get_session_fail_total(self) -> int:
+        with self._lock:
+            return int(getattr(self, "_session_fail_total", 0))
+
+    def get_key_fail_count(self, key: str) -> int:
+        with self._lock:
+            return int(self._fail_state.get(key, (0, 0.0))[0])
+
+    # --- Persisted Encrypted Security Breach Alerts (shown immediately on next startup) ---
+    def record_breach_alert(
+        self,
+        severity: str,
+        target: str,
+        fail_count: int,
+        action_taken: str,
+    ) -> dict[str, Any]:
+        entry = {
+            "id": f"breach_{int(time.time() * 1000)}_{secrets.token_hex(3)}",
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "severity": severity,
+            "target": target,
+            "fail_count": int(fail_count),
+            "action_taken": action_taken,
+            "seen": False,
+        }
+        with self._lock:
+            alerts = list(self._data.get("breach_alerts", []))
+            alerts.insert(0, entry)
+            self._data["breach_alerts"] = alerts[:50]
+            self.save()
+        return entry
+
+    def list_unseen_breach_alerts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [a for a in self._data.get("breach_alerts", []) if not a.get("seen", False)]
+
+    def mark_breach_alerts_seen(self) -> None:
+        with self._lock:
+            changed = False
+            for a in self._data.get("breach_alerts", []):
+                if not a.get("seen", False):
+                    a["seen"] = True
+                    changed = True
+            if changed:
+                self.save()
 
     def verify_rule_password(self, rule: LockRule, password: str) -> bool:
         if verify_password(password, rule.password_hash):

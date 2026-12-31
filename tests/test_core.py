@@ -140,16 +140,21 @@ class TestAppLockCore(unittest.TestCase):
         self.assertFalse(ok_diff)
 
     def test_ipc_hmac_auth(self) -> None:
-        srv = IPCServer("test-secret-123", lambda p: {"ok": True, "echo": p.get("cmd")})
-        srv.start()
-        try:
-            res = send_ipc_command("test-secret-123", {"cmd": "ping"})
-            self.assertEqual(res, {"ok": True, "echo": "ping"})
-            bad = send_ipc_command("wrong-secret", {"cmd": "ping"})
-            self.assertIsNotNone(bad)
-            self.assertFalse(bad["ok"])
-        finally:
-            srv.stop()
+        import applock.ipc as ipc_mod
+        orig_port = ipc_mod.PORT_FILE
+        with tempfile.TemporaryDirectory() as td:
+            ipc_mod.PORT_FILE = Path(td) / "guard.port"
+            srv = IPCServer("test-secret-123", lambda p: {"ok": True, "echo": p.get("cmd")})
+            srv.start()
+            try:
+                res = send_ipc_command("test-secret-123", {"cmd": "ping"})
+                self.assertEqual(res, {"ok": True, "echo": "ping"})
+                bad = send_ipc_command("wrong-secret", {"cmd": "ping"})
+                self.assertIsNotNone(bad)
+                self.assertFalse(bad["ok"])
+            finally:
+                srv.stop()
+                ipc_mod.PORT_FILE = orig_port
 
     def test_ui_bottom_buttons_always_fit_inside_window(self) -> None:
         """Verify bottom-packed action buttons fit completely inside auto-sized dialogs."""

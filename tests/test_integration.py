@@ -698,7 +698,7 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertEqual(self.store.clear_camera_trusted_apps(), 1)
         self.assertFalse(self.store.is_camera_trusted(evt1.app_key))
 
-        # Test real CameraPermissionDialog UI (wrong password -> correct password -> Allow Always)
+        # Test real CameraPermissionDialog UI (wrong password -> correct password -> Allow Session)
         root = tk.Tk()
         root.withdraw()
         try:
@@ -709,6 +709,7 @@ class TestIntegrationPipeline(unittest.TestCase):
                     app_name="OBS Studio",
                     app_detail=r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
                     rate_key="cam:test",
+                    auto_start_camera=False,
                 )
                 self._cam_dlg_result = dlg.decision
 
@@ -718,6 +719,56 @@ class TestIntegrationPipeline(unittest.TestCase):
             self.assertEqual(self._cam_dlg_result, "allow_session")
         finally:
             root.destroy()
+
+    def test_15_security_escalation_lock_shutdown_and_breach_alerts(self) -> None:
+        """Verify break-in escalation (Windows Lock+Security -> Critical Shutdown) & persisted next-boot alerts (mocked OS calls)."""
+        from unittest.mock import patch
+        import applock.security_response as sec
+
+        self.store.update_settings({
+            "lock_on_breakin_threshold": 3,
+            "shutdown_on_critical_breach": True,
+            "critical_breach_threshold": 5,
+            "high_priority_mode": True,
+        })
+        self.assertTrue(sec.boost_process_priority(realtime=False))
+
+        with (
+            patch.object(sec, "invoke_windows_security_and_lock", return_value=True) as m_lock,
+            patch.object(sec, "force_os_emergency_shutdown", return_value=True) as m_shut,
+        ):
+            for i in range(1, 3):
+                self.store.record_auth_result("test:target", False)
+                self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "none")
+            self.assertEqual(m_lock.call_count, 0)
+            self.assertEqual(m_shut.call_count, 0)
+
+            # 3rd fail hits lock_on_breakin_threshold=3 -> locks Windows & invokes Security
+            self.store.record_auth_result("test:target", False)
+            self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "windows_locked")
+            self.assertEqual(m_lock.call_count, 1)
+
+            # 4th fail -> below critical threshold (5)
+            self.store.record_auth_result("test:target", False)
+            self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "none")
+
+            # 5th fail hits critical_breach_threshold=5 -> forces emergency OS shutdown & persists alert
+            self.store.record_auth_result("test:target", False)
+            self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "critical_shutdown")
+            self.assertEqual(m_shut.call_count, 1)
+
+        # Simulate restart / reboot -> unseen breach alerts must persist in encrypted config for immediate notification!
+        reloaded = ConfigStore(
+            path=self.td / "config.dpapi",
+            audit_path=self.td / "audit.enc",
+            key_path=self.td / "master.key.dpapi",
+        )
+        alerts = reloaded.list_unseen_breach_alerts()
+        self.assertEqual(len(alerts), 2)
+        self.assertEqual(alerts[0]["severity"], "CRITICAL")
+        self.assertEqual(alerts[0]["fail_count"], 5)
+        reloaded.mark_breach_alerts_seen()
+        self.assertEqual(len(reloaded.list_unseen_breach_alerts()), 0)
 
     def _drive_cam_dialog(self, root: tk.Tk) -> None:
         for w in root.winfo_children():

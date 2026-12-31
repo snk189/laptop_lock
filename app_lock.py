@@ -250,6 +250,7 @@ class AppLockController:
         self._ifeo_open_keys: set[str] = set()
         self._dashboard: Optional[DashboardWindow] = None
         self._intruder_dlg = None
+        self._breach_dlg = None
         self._master_prompt_open = False
         self._exiting = False
 
@@ -680,7 +681,28 @@ class AppLockController:
         )
         self._active_prompt_dlg = dlg
 
+    def _maybe_notify_breaches(self) -> None:
+        self.store.reload()
+        alerts = self.store.list_unseen_breach_alerts()
+        if not alerts:
+            return
+        top = alerts[0]
+        self.tray.show_notification(
+            "CRITICAL APPLOCK BREACH ALERT",
+            f"[{top.get('severity', 'HIGH')}] {top.get('target', '')}: {top.get('action_taken', '')}",
+        )
+        from applock.ui import BreachAlertDialog, IntruderAlertDialog
+        if self._breach_dlg is None or not self._breach_dlg.win.winfo_exists():
+            self._breach_dlg = BreachAlertDialog(
+                self.root,
+                self.store,
+                on_view_intruders=lambda: IntruderAlertDialog(self.root, self.store, unseen_only=False, modal=False),
+            )
+        else:
+            self._breach_dlg.win.lift()
+
     def _maybe_notify_intruders(self) -> None:
+        self._maybe_notify_breaches()
         self.store.reload()
         cnt = self.store.count_unseen_intruders()
         if cnt <= 0:
@@ -774,9 +796,15 @@ class AppLockController:
             pass
 
     def _watchdog_monitor_loop(self) -> None:
+        from applock.ipc import PORT_FILE
         while not self._exiting:
             if bool(self.store.get_setting("watchdog_enabled", True)):
                 self._ensure_watchdog_running()
+            if self.ipc.port and not PORT_FILE.is_file():
+                try:
+                    PORT_FILE.write_text(str(self.ipc.port), encoding="utf-8")
+                except Exception:
+                    pass
             time.sleep(1.2)
 
     def run(self) -> int:
@@ -791,6 +819,9 @@ class AppLockController:
             self.ipc.secret = self.store.ipc_secret
 
         clear_stop_token()
+        if bool(self.store.get_setting("high_priority_mode", True)):
+            from applock.security_response import boost_process_priority
+            boost_process_priority(realtime=False)
         # Ensure persisted flag cannot keep AppLock paused across restarts
         if not bool(self.store.get_setting("guard_enabled", True)):
             self.store.update_settings({"guard_enabled": True})
@@ -798,6 +829,9 @@ class AppLockController:
         self.guard.start()
         self.camera_guard.start()
         self.tray.start()
+
+        # Notify immediately on Windows sign-in / startup if any serious breach or intruder occurred!
+        self.root.after(700, self._maybe_notify_intruders)
 
         threading.Thread(
             target=self._watchdog_monitor_loop,
@@ -848,7 +882,12 @@ def _run_watchdog(store: ConfigStore, target_pid: int) -> int:
         if has_valid_stop_token(store.ipc_secret) or not bool(store.get_setting("watchdog_enabled", True)):
             return 0
         if not psutil.pid_exists(pid):
-            # Unauthorized termination -> immediately respawn daemon!
+            # Unauthorized termination -> record encrypted breach alert for next unlock/boot + immediately respawn daemon!
+            try:
+                store.record_breach_alert("HIGH", "AppLock Guard Process", 1, "Unauthorized Kill Blocked — Daemon Respawned")
+                store.log_event("unauthorized_kill_respawn", "security", "AppLock Guard", "watchdog")
+            except Exception:
+                pass
             try:
                 p = subprocess.Popen(
                     [_pythonw_exe(), str(APP_ENTRY), "--daemon"],
