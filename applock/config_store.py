@@ -63,19 +63,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "intruder_delay_seconds": 5.0,
         "hide_tray_icon": False,
         "watchdog_enabled": True,
-        "lock_on_breakin_threshold": 5,
-        "shutdown_on_critical_breach": True,
-        "critical_breach_threshold": 10,
+        "invoke_security_on_tamper": True,
+        "shutdown_on_tamper_burst": True,
+        "tamper_shutdown_threshold": 2,
         "high_priority_mode": True,
     },
     # Encoded SFace 128-d L2-normalized embeddings (no raw photos stored)
     "face_embeddings": [],
     # Encrypted intruder alert metadata (images stored as AES-256-GCM .enc blobs)
     "intruder_alerts": [],
-    # Encrypted security breach escalation history (shown immediately on next boot/startup)
+    # Encrypted malware/tamper escalation history (shown immediately on next boot/startup)
     "breach_alerts": [],
-    # Trusted camera apps (normalized exe paths or UWP package ids allowed without asking)
-    "camera_trusted_apps": [],
+    # Permanently blocked camera apps ("Deny Always")
+    "camera_blocked_apps": [],
     # profile_dir -> {display_name, password_hash, enabled, allow_face_id, allow_master_fallback}
     "chrome_profiles": {},
     # normalized_exe_path -> {display_name, exe_path, password_hash, enabled, allow_face_id, allow_master_fallback}
@@ -451,30 +451,30 @@ class ConfigStore:
                 ))
             return out
 
-    # --- Camera Privacy Trusted Apps ---
-    def list_camera_trusted_apps(self) -> list[str]:
+    # --- Camera Privacy Blocked Apps ("Deny Always") ---
+    def list_camera_blocked_apps(self) -> list[str]:
         with self._lock:
-            return list(self._data.get("camera_trusted_apps", []))
+            return list(self._data.get("camera_blocked_apps", []))
 
-    def is_camera_trusted(self, app_key: str) -> bool:
+    def is_camera_blocked(self, app_key: str) -> bool:
         norm = app_key.strip().lower()
         with self._lock:
-            return norm in {x.strip().lower() for x in self._data.get("camera_trusted_apps", [])}
+            return norm in {x.strip().lower() for x in self._data.get("camera_blocked_apps", [])}
 
-    def add_camera_trusted_app(self, app_key: str) -> None:
+    def add_camera_blocked_app(self, app_key: str) -> None:
         norm = app_key.strip().lower()
         if not norm:
             return
         with self._lock:
-            trusted = [x for x in self._data.get("camera_trusted_apps", []) if x.strip().lower() != norm]
-            trusted.append(norm)
-            self._data["camera_trusted_apps"] = trusted
+            blocked = [x for x in self._data.get("camera_blocked_apps", []) if x.strip().lower() != norm]
+            blocked.append(norm)
+            self._data["camera_blocked_apps"] = blocked
             self.save()
 
-    def clear_camera_trusted_apps(self) -> int:
+    def clear_camera_blocked_apps(self) -> int:
         with self._lock:
-            n = len(self._data.get("camera_trusted_apps", []))
-            self._data["camera_trusted_apps"] = []
+            n = len(self._data.get("camera_blocked_apps", []))
+            self._data["camera_blocked_apps"] = []
             self.save()
             return n
 
@@ -571,30 +571,30 @@ class ConfigStore:
                 ))
             return out
 
-    # --- Camera Privacy Trusted Apps ---
-    def list_camera_trusted_apps(self) -> list[str]:
+    # --- Camera Privacy Blocked Apps ("Deny Always") ---
+    def list_camera_blocked_apps(self) -> list[str]:
         with self._lock:
-            return list(self._data.get("camera_trusted_apps", []))
+            return list(self._data.get("camera_blocked_apps", []))
 
-    def is_camera_trusted(self, app_key: str) -> bool:
+    def is_camera_blocked(self, app_key: str) -> bool:
         norm = app_key.strip().lower()
         with self._lock:
-            return norm in {x.strip().lower() for x in self._data.get("camera_trusted_apps", [])}
+            return norm in {x.strip().lower() for x in self._data.get("camera_blocked_apps", [])}
 
-    def add_camera_trusted_app(self, app_key: str) -> None:
+    def add_camera_blocked_app(self, app_key: str) -> None:
         norm = app_key.strip().lower()
         if not norm:
             return
         with self._lock:
-            trusted = [x for x in self._data.get("camera_trusted_apps", []) if x.strip().lower() != norm]
-            trusted.append(norm)
-            self._data["camera_trusted_apps"] = trusted
+            blocked = [x for x in self._data.get("camera_blocked_apps", []) if x.strip().lower() != norm]
+            blocked.append(norm)
+            self._data["camera_blocked_apps"] = blocked
             self.save()
 
-    def clear_camera_trusted_apps(self) -> int:
+    def clear_camera_blocked_apps(self) -> int:
         with self._lock:
-            n = len(self._data.get("camera_trusted_apps", []))
-            self._data["camera_trusted_apps"] = []
+            n = len(self._data.get("camera_blocked_apps", []))
+            self._data["camera_blocked_apps"] = []
             self.save()
             return n
 

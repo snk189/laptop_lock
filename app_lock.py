@@ -730,12 +730,12 @@ class AppLockController:
             app_detail=detail,
             rate_key=f"cam:{evt.app_key}",
         )
-        if dlg.decision == "allow_always":
-            self.camera_guard.resolve_allow(evt.app_key, trust_always=True)
-        elif dlg.decision == "allow_session":
-            self.camera_guard.resolve_allow(evt.app_key, trust_always=False)
+        if dlg.decision == "allow_session":
+            self.camera_guard.resolve_allow(evt.app_key)
+        elif dlg.decision == "deny_always":
+            self.camera_guard.resolve_deny(evt.app_key, deny_always=True)
         else:
-            self.camera_guard.resolve_deny(evt.app_key)
+            self.camera_guard.resolve_deny(evt.app_key, deny_always=False)
         if self._dashboard and self._dashboard.win.winfo_exists():
             self._dashboard.refresh_all()
 
@@ -871,23 +871,37 @@ def _acquire_single_instance_mutex() -> bool:
 
 
 def _run_watchdog(store: ConfigStore, target_pid: int) -> int:
-    """Monitors the main AppLock daemon; respawns it automatically unless authorized exit occurred."""
+    """Monitors the main AppLock daemon; invokes malware defense & respawns on unauthorized kill."""
     import psutil
     from applock.protection import has_valid_stop_token
+    from applock.security_response import boost_process_priority, handle_malware_tamper_escalation
 
+    boost_process_priority(realtime=False)
     pid = target_pid
+    tamper_hits: list[float] = []
     while True:
         time.sleep(0.75)
         store.reload()
         if has_valid_stop_token(store.ipc_secret) or not bool(store.get_setting("watchdog_enabled", True)):
             return 0
-        if not psutil.pid_exists(pid):
-            # Unauthorized termination -> record encrypted breach alert for next unlock/boot + immediately respawn daemon!
+        file_missing = not APP_ENTRY.is_file()
+        if file_missing or not psutil.pid_exists(pid):
+            now = time.monotonic()
+            tamper_hits = [t for t in tamper_hits if now - t < 90.0]
+            tamper_hits.append(now)
+            detail = "Runtime files deleted" if file_missing else "Unauthorized process termination without password"
             try:
-                store.record_breach_alert("HIGH", "AppLock Guard Process", 1, "Unauthorized Kill Blocked — Daemon Respawned")
-                store.log_event("unauthorized_kill_respawn", "security", "AppLock Guard", "watchdog")
+                handle_malware_tamper_escalation(
+                    store,
+                    "AppLock Guard Process",
+                    detail,
+                    tamper_count=len(tamper_hits),
+                )
             except Exception:
                 pass
+            if file_missing:
+                time.sleep(1.5)
+                continue
             try:
                 p = subprocess.Popen(
                     [_pythonw_exe(), str(APP_ENTRY), "--daemon"],

@@ -340,27 +340,21 @@ class CameraPrivacyGuard:
             for pid in evt.suspended_pids:
                 _resume_pid(pid)
 
-    def resolve_allow(self, app_key: str, trust_always: bool = False) -> None:
+    def resolve_allow(self, app_key: str) -> None:
         with self._lock:
             evt = self._pending.pop(app_key, None)
             self._session_allowed[app_key] = time.monotonic()
-        if trust_always:
-            self.store.add_camera_trusted_app(app_key)
         if evt is not None:
             for pid in evt.suspended_pids:
                 _resume_pid(pid)
             self.store.log_event(
-                "camera_trusted_always" if trust_always else "camera_allowed_session",
+                "camera_allowed_session",
                 "camera",
                 evt.display_name,
-                "master_password",
+                "owner_verified",
             )
 
-    def resolve_deny(self, app_key: str) -> None:
-        with self._lock:
-            evt = self._pending.pop(app_key, None)
-        if evt is None:
-            return
+    def _kill_camera_event(self, evt: CameraAccessEvent) -> None:
         kill_pids = evt.capture_pids if evt.capture_pids else evt.pids
         for pid in evt.suspended_pids:
             if pid not in kill_pids:
@@ -375,7 +369,21 @@ class CameraPrivacyGuard:
                 pass
         if evt.is_packaged:
             _close_uwp_camera_frame(evt.display_name)
-        self.store.log_event("camera_denied", "camera", evt.display_name, "blocked")
+
+    def resolve_deny(self, app_key: str, deny_always: bool = False) -> None:
+        with self._lock:
+            evt = self._pending.pop(app_key, None)
+        if deny_always:
+            self.store.add_camera_blocked_app(app_key)
+        if evt is None:
+            return
+        self._kill_camera_event(evt)
+        self.store.log_event(
+            "camera_denied_always" if deny_always else "camera_denied",
+            "camera",
+            evt.display_name,
+            "blocked_permanently" if deny_always else "blocked",
+        )
 
     def _is_exempt(self, app_key: str, exe_path: str, is_packaged: bool) -> bool:
         if is_packaged and not exe_path.lower().endswith(".exe"):
@@ -428,8 +436,6 @@ class CameraPrivacyGuard:
         for app_key, (display_name, exe_path, is_packaged, pids, cap_pids) in candidates.items():
             if self._is_exempt(app_key, exe_path, is_packaged):
                 continue
-            if self.store.is_camera_trusted(app_key):
-                continue
             with self._lock:
                 if app_key in self._session_allowed or app_key in self._pending:
                     continue
@@ -450,6 +456,13 @@ class CameraPrivacyGuard:
                 pids=pids,
                 capture_pids=cap_pids,
             )
+
+            # Permanently denied apps ("Deny Always") are blocked immediately without prompting
+            if self.store.is_camera_blocked(app_key):
+                self._kill_camera_event(evt)
+                self.store.log_event("camera_blocked_always", "camera", display_name, "auto_denied")
+                continue
+
             targets = cap_pids if cap_pids else pids
             for pid in targets:
                 if _suspend_pid(pid):

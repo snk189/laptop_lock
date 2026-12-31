@@ -680,7 +680,7 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertFalse(cg._is_exempt("microsoft.windowscamera_8wekyb3d8bbwe", r"C:\Program Files\WindowsApps\Microsoft.WindowsCamera\WindowsCamera.exe", True))
         self.assertFalse(cg._is_exempt(r"c:\program files\zoom\zoom.exe", r"C:\Program Files\Zoom\Zoom.exe", False))
 
-        # Test Allow Session + Trust Always + Clear Trusted Apps
+        # Test Allow Session + Deny + Deny Always + Clear Blocked Apps
         evt1 = CameraAccessEvent(
             app_key=r"c:\program files\zoom\zoom.exe",
             display_name="Zoom",
@@ -688,17 +688,18 @@ class TestIntegrationPipeline(unittest.TestCase):
             is_packaged=False,
         )
         cg._pending[evt1.app_key] = evt1
-        cg.resolve_allow(evt1.app_key, trust_always=False)
+        cg.resolve_allow(evt1.app_key)
         self.assertIn(evt1.app_key, cg._session_allowed)
-        self.assertFalse(self.store.is_camera_trusted(evt1.app_key))
+        self.assertFalse(self.store.is_camera_blocked(evt1.app_key))
 
         cg._pending[evt1.app_key] = evt1
-        cg.resolve_allow(evt1.app_key, trust_always=True)
-        self.assertTrue(self.store.is_camera_trusted(evt1.app_key))
-        self.assertEqual(self.store.clear_camera_trusted_apps(), 1)
-        self.assertFalse(self.store.is_camera_trusted(evt1.app_key))
+        cg.resolve_deny(evt1.app_key, deny_always=True)
+        self.assertTrue(self.store.is_camera_blocked(evt1.app_key))
+        self.assertEqual(self.store.clear_camera_blocked_apps(), 1)
+        self.assertFalse(self.store.is_camera_blocked(evt1.app_key))
 
-        # Test real CameraPermissionDialog UI (wrong password -> correct password -> Allow Session)
+        # Test 2-stage CameraPermissionDialog:
+        # Stage 1 hides Allow/Deny/Deny Always until Enter verifies password -> Stage 2 reveals all 3 and waits!
         root = tk.Tk()
         root.withdraw()
         try:
@@ -714,21 +715,25 @@ class TestIntegrationPipeline(unittest.TestCase):
                 self._cam_dlg_result = dlg.decision
 
             self._cam_dlg_result = None
+            self._cam_stage1_action_packed = None
+            self._cam_stage2_btns = []
             root.after(120, lambda: self._drive_cam_dialog(root))
             _drive()
-            self.assertEqual(self._cam_dlg_result, "allow_session")
+            self.assertFalse(self._cam_stage1_action_packed)
+            self.assertEqual(self._cam_stage2_btns, ["Allow", "Deny", "Deny Always"])
+            self.assertEqual(self._cam_dlg_result, "deny_always")
         finally:
             root.destroy()
 
     def test_15_security_escalation_lock_shutdown_and_breach_alerts(self) -> None:
-        """Verify break-in escalation (Windows Lock+Security -> Critical Shutdown) & persisted next-boot alerts (mocked OS calls)."""
+        """Verify malware/tamper escalation ONLY (never wrong passwords) & persisted next-boot alerts."""
         from unittest.mock import patch
         import applock.security_response as sec
 
         self.store.update_settings({
-            "lock_on_breakin_threshold": 3,
-            "shutdown_on_critical_breach": True,
-            "critical_breach_threshold": 5,
+            "invoke_security_on_tamper": True,
+            "shutdown_on_tamper_burst": True,
+            "tamper_shutdown_threshold": 2,
             "high_priority_mode": True,
         })
         self.assertTrue(sec.boost_process_priority(realtime=False))
@@ -737,27 +742,27 @@ class TestIntegrationPipeline(unittest.TestCase):
             patch.object(sec, "invoke_windows_security_and_lock", return_value=True) as m_lock,
             patch.object(sec, "force_os_emergency_shutdown", return_value=True) as m_shut,
         ):
-            for i in range(1, 3):
+            # Wrong password attempts must NEVER invoke OS lock/shutdown
+            for _ in range(12):
                 self.store.record_auth_result("test:target", False)
-                self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "none")
             self.assertEqual(m_lock.call_count, 0)
             self.assertEqual(m_shut.call_count, 0)
 
-            # 3rd fail hits lock_on_breakin_threshold=3 -> locks Windows & invokes Security
-            self.store.record_auth_result("test:target", False)
-            self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "windows_locked")
+            # 1st unauthorized kill/tamper -> invokes Windows Security + LockWorkStation
+            self.assertEqual(
+                sec.handle_malware_tamper_escalation(self.store, "AppLock Guard", "Unauthorized kill", tamper_count=1),
+                "security_invoked",
+            )
             self.assertEqual(m_lock.call_count, 1)
+            self.assertEqual(m_shut.call_count, 0)
 
-            # 4th fail -> below critical threshold (5)
-            self.store.record_auth_result("test:target", False)
-            self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "none")
-
-            # 5th fail hits critical_breach_threshold=5 -> forces emergency OS shutdown & persists alert
-            self.store.record_auth_result("test:target", False)
-            self.assertEqual(sec.handle_failed_auth_escalation(self.store, "test:target", "Chrome"), "critical_shutdown")
+            # 2nd tamper attack within burst window -> Force OS Shutdown & persists critical alert
+            self.assertEqual(
+                sec.handle_malware_tamper_escalation(self.store, "AppLock Guard", "Unauthorized kill", tamper_count=2),
+                "critical_shutdown",
+            )
             self.assertEqual(m_shut.call_count, 1)
 
-        # Simulate restart / reboot -> unseen breach alerts must persist in encrypted config for immediate notification!
         reloaded = ConfigStore(
             path=self.td / "config.dpapi",
             audit_path=self.td / "audit.enc",
@@ -766,19 +771,49 @@ class TestIntegrationPipeline(unittest.TestCase):
         alerts = reloaded.list_unseen_breach_alerts()
         self.assertEqual(len(alerts), 2)
         self.assertEqual(alerts[0]["severity"], "CRITICAL")
-        self.assertEqual(alerts[0]["fail_count"], 5)
         reloaded.mark_breach_alerts_seen()
         self.assertEqual(len(reloaded.list_unseen_breach_alerts()), 0)
 
     def _drive_cam_dialog(self, root: tk.Tk) -> None:
         for w in root.winfo_children():
             if isinstance(w, tk.Toplevel):
-                for child in w.winfo_children():
-                    for sub in child.winfo_children():
-                        if isinstance(sub, tk.Entry):
-                            sub.insert(0, "MasterTest#99")
-                            sub.event_generate("<Return>")
-                            return
+                # Stage 1: action buttons must NOT be mapped yet!
+                btns_now = []
+                def _walk_btns(widget):
+                    for ch in widget.winfo_children():
+                        if isinstance(ch, tk.Button) and ch.winfo_ismapped():
+                            btns_now.append(ch.cget("text"))
+                        _walk_btns(ch)
+                _walk_btns(w)
+                self._cam_stage1_action_packed = any(t in ("Allow", "Deny", "Deny Always") for t in btns_now)
+
+                # Submit password with <Return> -> must switch to Stage 2, NOT close!
+                def _find_entry(widget):
+                    for ch in widget.winfo_children():
+                        if isinstance(ch, tk.Entry):
+                            return ch
+                        res = _find_entry(ch)
+                        if res:
+                            return res
+                    return None
+                ent = _find_entry(w)
+                if ent:
+                    ent.insert(0, "MasterTest#99")
+                    ent.event_generate("<Return>")
+                root.after(100, lambda: self._drive_cam_stage2(w))
+                return
+
+    def _drive_cam_stage2(self, top: tk.Toplevel) -> None:
+        found = {}
+        def _collect(widget):
+            for ch in widget.winfo_children():
+                if isinstance(ch, tk.Button) and ch.winfo_ismapped():
+                    found[ch.cget("text")] = ch
+                _collect(ch)
+        _collect(top)
+        self._cam_stage2_btns = [t for t in ("Allow", "Deny", "Deny Always") if t in found]
+        if "Deny Always" in found:
+            found["Deny Always"].invoke()
 
 
 if __name__ == "__main__":

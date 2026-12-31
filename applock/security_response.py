@@ -182,38 +182,44 @@ def force_os_emergency_shutdown(reason: str = "AppLock Guard Critical Security B
     return False
 
 
-def handle_failed_auth_escalation(store, rate_key: str, target_name: str) -> str:
-    """Escalate repeated failed unlock attempts to Windows Security Lock and Emergency OS Shutdown.
+def handle_malware_tamper_escalation(
+    store,
+    target_name: str,
+    detail: str,
+    tamper_count: int = 1,
+) -> str:
+    """Escalate malware / unauthorized AppLock tampering ONLY (never wrong friend passwords).
 
-    Returns one of: "none", "windows_locked", "critical_shutdown".
+    - 1st tamper/kill attack: invokes Windows Security + locks Workstation & saves breach alert.
+    - Repeated/severe tamper (>= tamper_shutdown_threshold): forces immediate OS shutdown & persists boot alert.
+    Returns: "none" | "security_invoked" | "critical_shutdown".
     """
-    session_fails = store.get_session_fail_total()
-    lock_thresh = max(3, int(store.get_setting("lock_on_breakin_threshold", 5)))
-    shutdown_on_crit = bool(store.get_setting("shutdown_on_critical_breach", True))
-    crit_thresh = max(lock_thresh + 2, int(store.get_setting("critical_breach_threshold", 10)))
+    invoke_sec = bool(store.get_setting("invoke_security_on_tamper", True))
+    shutdown_burst = bool(store.get_setting("shutdown_on_tamper_burst", True))
+    crit_thresh = max(2, int(store.get_setting("tamper_shutdown_threshold", 2)))
 
-    if shutdown_on_crit and session_fails >= crit_thresh:
+    if shutdown_burst and tamper_count >= crit_thresh:
         store.record_breach_alert(
             "CRITICAL",
             target_name,
-            session_fails,
-            "Forced OS Emergency Shutdown",
+            tamper_count,
+            f"Emergency OS Shutdown ({detail})",
         )
-        store.log_event("critical_breach_shutdown", "security", target_name, f"{session_fails}_fails")
+        store.log_event("malware_tamper_shutdown", "security", target_name, f"{tamper_count}_tamper_hits")
         force_os_emergency_shutdown(
-            f"AppLock Guard: {session_fails} failed unlock attempts on {target_name}."
+            f"AppLock Guard Malware Defense: {detail} ({tamper_count} hits)."
         )
         return "critical_shutdown"
 
-    if session_fails >= lock_thresh and (session_fails == lock_thresh or session_fails % lock_thresh == 0):
+    if invoke_sec:
         store.record_breach_alert(
             "HIGH",
             target_name,
-            session_fails,
-            "Windows Locked + Windows Security Invoked",
+            tamper_count,
+            f"Windows Security Invoked + Workstation Locked ({detail})",
         )
-        store.log_event("breakin_windows_locked", "security", target_name, f"{session_fails}_fails")
+        store.log_event("malware_tamper_security", "security", target_name, detail)
         invoke_windows_security_and_lock(run_defender_quick_scan=True)
-        return "windows_locked"
+        return "security_invoked"
 
     return "none"

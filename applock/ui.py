@@ -52,7 +52,7 @@ from .protection import (
     sync_protected_runtime,
     uninstall_elevated_task,
 )
-from .security_response import boost_process_priority, handle_failed_auth_escalation
+from .security_response import boost_process_priority
 from .shortcuts import (
     create_all_locked_chrome_shortcuts,
     create_app_gate_shortcut,
@@ -786,10 +786,7 @@ class LockPromptDialog:
         else:
             cooldown = self.store.record_auth_result(self.rate_key, False)
             self._pw_entry.delete(0, "end")
-            esc = handle_failed_auth_escalation(self.store, self.rate_key, self.title_label)
-            if esc == "windows_locked":
-                self._err_label.config(text="Too many failed attempts — Windows locked & Security invoked.")
-            elif cooldown > 0:
+            if cooldown > 0:
                 self._err_label.config(text=f"Incorrect password. Wait {int(cooldown)}s before retrying.")
             else:
                 self._err_label.config(text="Incorrect password. Try again.")
@@ -1654,7 +1651,10 @@ class ChromeProfileGateDialog:
 
 
 class CameraPermissionDialog:
-    """Modal prompt shown whenever a non-AppLock app tries to access the local webcam."""
+    """Two-stage Camera Privacy Gate:
+    Stage 1: Authenticate via Camera Face ID or Master Password (Enter submits password; NO action buttons shown yet).
+    Stage 2: After verification, reveals Allow / Deny / Deny Always and waits for explicit user choice.
+    """
 
     def __init__(
         self,
@@ -1668,7 +1668,8 @@ class CameraPermissionDialog:
         self.store = store
         self.app_name = app_name
         self.rate_key = rate_key
-        self.decision: str = "deny"  # "deny" | "allow_session" | "allow_always"
+        self.decision: str = "deny"  # "deny" | "deny_always" | "allow_session"
+        self.authenticated: bool = False
         self._closed = False
         self._cam_stop = threading.Event()
         self._cam_queue: queue.Queue = queue.Queue(maxsize=4)
@@ -1708,7 +1709,7 @@ class CameraPermissionDialog:
         ).pack(anchor="w", padx=16, pady=(2, 4))
         tk.Label(
             hdr,
-            text="Privacy: AppLock camera frames stay strictly in RAM (never written unencrypted or sent over network).",
+            text="Privacy: AppLock camera frames stay strictly in RAM (never saved unencrypted or sent over network).",
             bg=SURFACE,
             fg=SUCCESS,
             font=(FONT, 8),
@@ -1716,15 +1717,16 @@ class CameraPermissionDialog:
             justify="left",
         ).pack(anchor="w", padx=16, pady=(0, 10))
 
-        body = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
-        body.pack(fill="x", padx=18, pady=(0, 10))
+        # --- Stage 1: Authentication Gate (NO Allow/Deny buttons shown yet!) ---
+        self._auth_frame = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        self._auth_frame.pack(fill="x", padx=18, pady=(0, 16))
 
         self._face_ok = self.store.has_face_enrolled and models_available()[0]
         self._cam_label = None
         self._cam_status = None
         if self._face_ok:
-            cam_box = tk.Frame(body, bg="#0b1120", highlightthickness=1, highlightbackground=BORDER)
-            cam_box.pack(fill="x", padx=16, pady=(12, 6))
+            cam_box = tk.Frame(self._auth_frame, bg="#0b1120", highlightthickness=1, highlightbackground=BORDER)
+            cam_box.pack(fill="x", padx=16, pady=(12, 8))
             self._cam_label = tk.Label(
                 cam_box,
                 text="Camera Face ID ready",
@@ -1737,49 +1739,64 @@ class CameraPermissionDialog:
             self._cam_label.pack(pady=(6, 2))
             self._cam_status = tk.Label(
                 cam_box,
-                text="Starting Face ID..." if bool(self.store.get_setting("auto_start_camera", True)) else "Click Face ID or enter Master Password",
+                text="Verifying owner with Face ID..." if bool(self.store.get_setting("auto_start_camera", True)) else "Enter Master Password to unlock options",
                 bg="#0b1120",
                 fg=TEXT_MUTED,
                 font=(FONT, 8),
             )
             self._cam_status.pack(pady=(0, 6))
 
-        self._trust_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            body,
-            text="Trust this app always after verifying (do not ask again)",
-            variable=self._trust_var,
-            bg=SURFACE,
-            fg=TEXT,
-            selectcolor=SURFACE_ALT,
-            activebackground=SURFACE,
-            activeforeground=TEXT,
-            font=(FONT, 9),
-        ).pack(anchor="w", padx=16, pady=(8, 4))
-
         tk.Label(
-            body,
-            text="Master Password (or unlock with Face ID above):",
+            self._auth_frame,
+            text="Verify with Camera Face ID or Master Password first to choose Allow / Deny:",
             bg=SURFACE,
             fg=TEXT_MUTED,
             font=(FONT, 9),
-        ).pack(anchor="w", padx=16, pady=(2, 4))
+            wraplength=460,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(8, 4))
 
-        self._pw_entry = _entry(body, show="•", width=36)
+        self._pw_entry = _entry(self._auth_frame, show="•", width=36)
         self._pw_entry.pack(fill="x", padx=16, pady=(0, 6), ipady=7)
-        self._pw_entry.bind("<Return>", lambda _e: self._try_allow(trust_always=bool(self._trust_var.get())))
+        self._pw_entry.bind("<Return>", lambda _e: self._verify_password())
 
-        self._err = tk.Label(body, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9), wraplength=460)
-        self._err.pack(anchor="w", padx=16, pady=(0, 10))
+        self._err = tk.Label(self._auth_frame, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9), wraplength=460)
+        self._err.pack(anchor="w", padx=16, pady=(0, 6))
 
-        btns = tk.Frame(self.win, bg=BG)
-        btns.pack(fill="x", padx=18, pady=(0, 16))
-        _btn(btns, "Deny & Block Camera", self._deny, bg=DANGER, hover="#dc2626", bold=True).pack(side="right")
-        _btn(btns, "Trust Always", lambda: self._try_allow(trust_always=True), bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
-        _btn(btns, "Allow (This Session)", lambda: self._try_allow(trust_always=False), bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left")
+        self._unlock_btn = _btn(self._auth_frame, "Unlock Options (Enter)", self._verify_password, bg=ACCENT, hover=ACCENT_HOVER, bold=True)
+        self._unlock_btn.pack(fill="x", padx=16, pady=(0, 14))
 
-        self.win.protocol("WM_DELETE_WINDOW", self._deny)
-        _autosize_and_center(self.win, 530, 440 if self._face_ok else 330)
+        # --- Stage 2: Hidden until authenticated! ---
+        self._action_frame = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=SUCCESS)
+        self._verified_lbl = tk.Label(
+            self._action_frame,
+            text="",
+            bg=SURFACE,
+            fg=SUCCESS,
+            font=(FONT, 10, "bold"),
+        )
+        self._verified_lbl.pack(anchor="w", padx=16, pady=(14, 4))
+        tk.Label(
+            self._action_frame,
+            text=f"Choose what AppLock Guard should do for '{app_name}':",
+            bg=SURFACE,
+            fg=TEXT,
+            font=(FONT, 9),
+            wraplength=460,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 12))
+
+        btns = tk.Frame(self._action_frame, bg=SURFACE)
+        btns.pack(fill="x", padx=16, pady=(0, 16))
+        self._allow_btn = _btn(btns, "Allow", lambda: self._choose("allow_session"), bg=SUCCESS, hover="#059669", bold=True)
+        self._allow_btn.pack(side="left", padx=(0, 8))
+        self._deny_btn = _btn(btns, "Deny", lambda: self._choose("deny"), bg=WARNING, fg="#0b1120", hover="#d97706", bold=True)
+        self._deny_btn.pack(side="left", padx=(0, 8))
+        self._deny_always_btn = _btn(btns, "Deny Always", lambda: self._choose("deny_always"), bg=DANGER, hover="#dc2626", bold=True)
+        self._deny_always_btn.pack(side="right")
+
+        self.win.protocol("WM_DELETE_WINDOW", lambda: self._choose("deny"))
+        _autosize_and_center(self.win, 530, 420 if self._face_ok else 300)
         self.win.after(30, lambda: _force_foreground_focus(self.win, self._pw_entry))
         if auto_start_camera is None:
             auto_start_camera = bool(self.store.get_setting("auto_start_camera", True))
@@ -1790,7 +1807,7 @@ class CameraPermissionDialog:
         parent.wait_window(self.win)
 
     def _start_camera(self) -> None:
-        if self._closed or not self._face_ok:
+        if self._closed or not self._face_ok or self.authenticated:
             return
         self._cam_stop.clear()
         self._cam_thread = threading.Thread(target=self._cam_worker, daemon=True)
@@ -1812,7 +1829,7 @@ class CameraPermissionDialog:
             cap, first_frame = open_camera_with_frame(cam_idx)
             if cap is None:
                 try:
-                    self._cam_queue.put_nowait(("busy", "Camera busy by requesting app — enter Master Password or Deny."))
+                    self._cam_queue.put_nowait(("busy", "Camera held by requesting app — enter Master Password to unlock options."))
                 except Exception:
                     pass
                 return
@@ -1850,7 +1867,7 @@ class CameraPermissionDialog:
                 first_frame = None
 
     def _poll_cam(self) -> None:
-        if self._closed:
+        if self._closed or self.authenticated:
             return
         try:
             while True:
@@ -1867,39 +1884,48 @@ class CameraPermissionDialog:
                     self._cam_status.config(text=item[1], fg=WARNING)
                 elif kind == "verified":
                     self.store.record_auth_result(self.rate_key, True)
-                    self.decision = "allow_always" if bool(self._trust_var.get()) else "allow_session"
-                    self._close()
+                    self._enter_decision_stage("Camera Face ID")
                     return
         except queue.Empty:
             pass
         self.win.after(40, self._poll_cam)
 
-    def _try_allow(self, trust_always: bool) -> None:
+    def _verify_password(self) -> None:
+        if self.authenticated or self._closed:
+            return
         rem = self.store.check_cooldown(self.rate_key)
         if rem > 0.1:
             self._err.config(text=f"Too many failed attempts. Wait {int(rem) + 1}s...")
             return
         pw = self._pw_entry.get()
         if not pw:
-            self._err.config(text="Master password is required to allow camera access.")
+            self._err.config(text="Enter Master Password or use Camera Face ID.")
             return
         if self.store.verify_master_password(pw):
             self.store.record_auth_result(self.rate_key, True)
-            self.decision = "allow_always" if trust_always else "allow_session"
-            self._close()
+            self._enter_decision_stage("Master Password")
         else:
             cooldown = self.store.record_auth_result(self.rate_key, False)
             self._pw_entry.delete(0, "end")
-            esc = handle_failed_auth_escalation(self.store, self.rate_key, self.app_name)
-            if esc == "windows_locked":
-                self._err.config(text="Too many failed attempts — Windows locked & Security invoked.")
-            else:
-                self._err.config(
-                    text=f"Incorrect password. Wait {int(cooldown)}s..." if cooldown > 0 else "Incorrect password."
-                )
+            self._err.config(
+                text=f"Incorrect password. Wait {int(cooldown)}s..." if cooldown > 0 else "Incorrect password. Try again."
+            )
 
-    def _deny(self) -> None:
-        self.decision = "deny"
+    def _enter_decision_stage(self, verified_by: str) -> None:
+        if self.authenticated or self._closed:
+            return
+        self.authenticated = True
+        self._cam_stop.set()
+        self._auth_frame.pack_forget()
+        self._verified_lbl.config(text=f"Verified via {verified_by}")
+        self._action_frame.pack(fill="x", padx=18, pady=(0, 18))
+        _autosize_and_center(self.win, 530, 260)
+        _force_foreground_focus(self.win, self._allow_btn)
+
+    def _choose(self, decision: str) -> None:
+        if not self.authenticated and decision != "deny":
+            return
+        self.decision = decision
         self._close()
 
     def _close(self) -> None:
@@ -2371,20 +2397,28 @@ class DashboardWindow:
             font=(FONT, 9),
         ).pack(anchor="w", padx=14, pady=2)
 
+        self._sec_tamper_var = tk.BooleanVar(value=bool(self.store.get_setting("invoke_security_on_tamper", True)))
+        tk.Checkbutton(
+            scard,
+            text="Invoke Windows Security & Lock Windows if malware tries to kill/tamper with AppLock",
+            variable=self._sec_tamper_var,
+            command=lambda: self.store.update_settings({"invoke_security_on_tamper": bool(self._sec_tamper_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
         esc_row = tk.Frame(scard, bg=SURFACE)
         esc_row.pack(fill="x", padx=16, pady=(4, 8))
-        tk.Label(esc_row, text="Lock Windows & Security after failed attempts:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
-        self._lock_thresh_var = tk.StringVar(value=str(int(self.store.get_setting("lock_on_breakin_threshold", 5))))
-        lth_cb = ttk.Combobox(esc_row, textvariable=self._lock_thresh_var, values=["3", "5", "7", "10"], width=4, state="readonly")
-        lth_cb.pack(side="left", padx=(6, 14))
-        lth_cb.bind("<<ComboboxSelected>>", lambda _e: self.store.update_settings({"lock_on_breakin_threshold": int(self._lock_thresh_var.get())}))
-
-        self._crit_sd_var = tk.BooleanVar(value=bool(self.store.get_setting("shutdown_on_critical_breach", True)))
+        self._crit_sd_var = tk.BooleanVar(value=bool(self.store.get_setting("shutdown_on_tamper_burst", True)))
         tk.Checkbutton(
             esc_row,
-            text="Force OS Shutdown after:",
+            text="Force Emergency OS Shutdown if malware attacks repeatedly (>=",
             variable=self._crit_sd_var,
-            command=lambda: self.store.update_settings({"shutdown_on_critical_breach": bool(self._crit_sd_var.get())}),
+            command=lambda: self.store.update_settings({"shutdown_on_tamper_burst": bool(self._crit_sd_var.get())}),
             bg=SURFACE,
             fg=DANGER,
             selectcolor=SURFACE_ALT,
@@ -2392,11 +2426,11 @@ class DashboardWindow:
             activeforeground=DANGER,
             font=(FONT, 9, "bold"),
         ).pack(side="left")
-        self._crit_thresh_var = tk.StringVar(value=str(int(self.store.get_setting("critical_breach_threshold", 10))))
-        cth_cb = ttk.Combobox(esc_row, textvariable=self._crit_thresh_var, values=["8", "10", "15", "20"], width=4, state="readonly")
+        self._crit_thresh_var = tk.StringVar(value=str(int(self.store.get_setting("tamper_shutdown_threshold", 2))))
+        cth_cb = ttk.Combobox(esc_row, textvariable=self._crit_thresh_var, values=["2", "3", "5"], width=3, state="readonly")
         cth_cb.pack(side="left", padx=(4, 4))
-        cth_cb.bind("<<ComboboxSelected>>", lambda _e: self.store.update_settings({"critical_breach_threshold": int(self._crit_thresh_var.get())}))
-        tk.Label(esc_row, text="fails", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
+        cth_cb.bind("<<ComboboxSelected>>", lambda _e: self.store.update_settings({"tamper_shutdown_threshold": int(self._crit_thresh_var.get())}))
+        tk.Label(esc_row, text="tamper/kill hits; alerts immediately on next boot)", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
 
         self._sec_q_lbl = tk.Label(scard, text="", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9))
         self._sec_q_lbl.pack(anchor="w", padx=16, pady=(0, 8))
@@ -2424,8 +2458,8 @@ class DashboardWindow:
         self._runtime_btn = _btn(brow4, "Deploy Hidden Copy (Survives Desktop Delete)", self._deploy_protected_runtime, bg=SURFACE_ALT, hover="#283548")
         self._runtime_btn.pack(side="left", padx=(0, 6))
         _btn(brow4, "Lock Task Manager (taskmgr.exe)", self._lock_taskmgr, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
-        self._cam_trusted_btn = _btn(brow4, "Clear Trusted Camera Apps", self._clear_trusted_cameras, bg=SURFACE_ALT, hover="#283548")
-        self._cam_trusted_btn.pack(side="left")
+        self._cam_blocked_btn = _btn(brow4, "Clear Blocked Camera Apps", self._clear_blocked_cameras, bg=SURFACE_ALT, hover="#283548")
+        self._cam_blocked_btn.pack(side="left")
 
         ncard = tk.Frame(container, bg="#172033", highlightthickness=1, highlightbackground=BORDER)
         ncard.pack(fill="x", padx=(0, 6), pady=(0, 8))
@@ -2543,9 +2577,9 @@ class DashboardWindow:
                 text="Sync Hidden Copy (Protected in AppData)" if rt_ok else "Deploy Hidden Copy (Survives Desktop Delete)",
                 bg=SUCCESS if rt_ok else SURFACE_ALT,
             )
-        if hasattr(self, "_cam_trusted_btn"):
-            n_cam = len(self.store.list_camera_trusted_apps())
-            self._cam_trusted_btn.config(text=f"Clear Trusted Camera Apps ({n_cam})")
+        if hasattr(self, "_cam_blocked_btn"):
+            n_cam = len(self.store.list_camera_blocked_apps())
+            self._cam_blocked_btn.config(text=f"Clear Blocked Camera Apps ({n_cam})")
 
     def _refresh_log(self) -> None:
         if hasattr(self, "_intruder_tab_btn"):
@@ -2850,12 +2884,12 @@ class DashboardWindow:
                 messagebox.showwarning("Cancelled", "Administrator UAC permission was cancelled or failed.", parent=self.win)
         self._refresh_face_info()
 
-    def _clear_trusted_cameras(self) -> None:
-        n = self.store.clear_camera_trusted_apps()
+    def _clear_blocked_cameras(self) -> None:
+        n = self.store.clear_camera_blocked_apps()
         self._refresh_face_info()
         messagebox.showinfo(
-            "Trusted Cameras Cleared",
-            f"Removed {n} trusted camera app(s). Any non-AppLock app accessing the camera will ask permission again.",
+            "Blocked Cameras Cleared",
+            f"Removed {n} permanently blocked camera app(s). They will ask permission again next time.",
             parent=self.win,
         )
 
