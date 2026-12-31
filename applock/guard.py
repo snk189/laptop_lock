@@ -59,6 +59,19 @@ PROTECTED_EXE_NAMES = {
     "fontdrvhost.exe",
 }
 
+# Console/CLI interpreters: NEVER suspend headless background instances in 10ms _scan_processes;
+# only intercept interactive visible terminal windows in _check_hwnd.
+HEADLESS_CLI_NAMES = {
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "taskkill.exe",
+    "schtasks.exe",
+    "sc.exe",
+    "reg.exe",
+    "wmic.exe",
+}
+
 
 class _PROCESSENTRY32W(ctypes.Structure):
     _fields_ = [
@@ -700,7 +713,7 @@ class AppLockGuard:
                                         self._known_chrome_browser_pids.add(pid)
                         else:
                             seen_chrome_pids.add(pid)
-                    elif base in basenames and base not in PROTECTED_EXE_NAMES:
+                    elif base in basenames and base not in PROTECTED_EXE_NAMES and base not in HEADLESS_CLI_NAMES:
                         exe, norm = self._get_exe_cached(pid)
                         rule = app_rules.get(norm)
                         if rule and rule.enabled:

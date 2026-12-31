@@ -591,14 +591,17 @@ class TestIntegrationPipeline(unittest.TestCase):
         tools = prot.discover_system_tamper_tools()
         tool_names = {os.path.basename(p).lower() for _, p in tools}
         self.assertIn("taskmgr.exe", tool_names)
+        self.assertIn("regedit.exe", tool_names)
+        self.assertIn("mmc.exe", tool_names)
         self.assertIn("powershell.exe", tool_names)
         self.assertIn("cmd.exe", tool_names)
-        self.assertIn("taskkill.exe", tool_names)
 
         from applock.ifeo import IFEO_BLOCKLIST
         self.assertNotIn("taskmgr.exe", IFEO_BLOCKLIST)
-        self.assertNotIn("powershell.exe", IFEO_BLOCKLIST)
-        self.assertNotIn("taskkill.exe", IFEO_BLOCKLIST)
+        self.assertNotIn("regedit.exe", IFEO_BLOCKLIST)
+        self.assertNotIn("mmc.exe", IFEO_BLOCKLIST)
+        self.assertIn("powershell.exe", IFEO_BLOCKLIST)
+        self.assertIn("cmd.exe", IFEO_BLOCKLIST)
         self.assertIn("chrome.exe", IFEO_BLOCKLIST)
         self.assertIn("pythonw.exe", IFEO_BLOCKLIST)
 

@@ -24,9 +24,9 @@ from typing import Iterable
 IFEO_ROOT = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
 DEBUG_ONLY_THIS_PROCESS = 0x00000002
 
-# Never put IFEO on core Windows shell/runtime processes or multi-process sandboxed browsers.
-# Tamper/admin tools (taskmgr, powershell, cmd, regedit, mmc, taskkill, schtasks, etc.) ARE allowed
-# when the user explicitly locks them with OS Kernel Pre-Launch Lock (0ms block before execution).
+# Never put IFEO on core Windows shell/runtime processes, multi-process sandboxed browsers,
+# or headless CLI shells/commands (cmd/powershell/schtasks/taskkill break IDE & OS background tasks under IFEO).
+# GUI admin/tamper tools (taskmgr, regedit, mmc, msconfig, procexp, SystemInformer) CAN use 0ms IFEO safely.
 IFEO_BLOCKLIST = {
     "chrome.exe",
     "msedge.exe",
@@ -35,6 +35,15 @@ IFEO_BLOCKLIST = {
     "pythonw.exe",
     "explorer.exe",
     "conhost.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wt.exe",
+    "taskkill.exe",
+    "schtasks.exe",
+    "sc.exe",
+    "reg.exe",
+    "wmic.exe",
     "svchost.exe",
     "winlogon.exe",
     "csrss.exe",
