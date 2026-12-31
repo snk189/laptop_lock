@@ -737,7 +737,7 @@ class LockPromptDialog:
 
         # Bring to front & focus entry cleanly (no repeated focus-steal timer loops)
         self.win.after(20, self._focus_prompt)
-        self.win.after(30, self._poll_camera_queue)
+        self.win.after(25, self._poll_camera_queue)
         self.win.after(250, self._refresh_cooldown)
 
     def _focus_prompt(self) -> None:
@@ -984,7 +984,7 @@ class LockPromptDialog:
                         self._face_btn.config(text="Retry Camera Face ID", bg=ACCENT)
         except queue.Empty:
             pass
-        self.win.after(35, self._poll_camera_queue)
+        self.win.after(25, self._poll_camera_queue)
 
     def _cancel(self) -> None:
         self._finish(None)
@@ -1796,8 +1796,8 @@ class CameraPermissionDialog:
         if self._face_ok and auto_start_camera:
             self._start_camera()
         _autosize_and_center(self.win, 530, 500 if self._face_ok else 310)
-        self.win.after(30, lambda: _force_foreground_focus(self.win, self._pw_entry))
-        self.win.after(35, self._poll_cam)
+        self.win.after(20, lambda: _force_foreground_focus(self.win, self._pw_entry))
+        self.win.after(25, self._poll_cam)
         self.win.grab_set()
         parent.wait_window(self.win)
 
@@ -1814,14 +1814,31 @@ class CameraPermissionDialog:
         require_live = bool(self.store.get_setting("require_liveness", True))
         live_mode = str(self.store.get_setting("liveness_mode", "motion")) if require_live else "off"
         gallery = self.store.get_face_embeddings()
-        try:
-            engine = get_face_engine()
-        except Exception:
-            return
+
+        engine_holder: list = []
+        engine_err: list = []
+
+        def _load_eng():
+            try:
+                engine_holder.append(get_face_engine())
+            except Exception as exc:
+                engine_err.append(str(exc))
+
+        t_eng = threading.Thread(target=_load_eng, daemon=True)
+        t_eng.start()
+
         with _CAMERA_LOCK:
             if self._cam_stop.is_set():
                 return
-            cap, first_frame = open_camera_with_frame(cam_idx)
+            cap, first_frame = None, None
+            for attempt in range(3):
+                if self._cam_stop.is_set():
+                    return
+                cap, first_frame = open_camera_with_frame(cam_idx)
+                if cap is not None:
+                    break
+                if attempt < 2:
+                    time.sleep(0.15)
             if cap is None:
                 try:
                     self._cam_queue.put_nowait(("busy", "Camera held by requesting app — enter Master Password to unlock options."))
@@ -1833,6 +1850,15 @@ class CameraPermissionDialog:
                     self._cam_queue.put_nowait(("frame", first_frame, None, "Scanning face..."))
                 except Exception:
                     pass
+            t_eng.join(timeout=5.0)
+            if engine_err or not engine_holder:
+                cap.release()
+                try:
+                    self._cam_queue.put_nowait(("busy", "Face engine unavailable — enter Master Password to unlock options."))
+                except Exception:
+                    pass
+                return
+            engine = engine_holder[0]
             tracker = LivenessTracker(mode=live_mode)
             start_ts = time.monotonic()
             try:
@@ -1902,7 +1928,7 @@ class CameraPermissionDialog:
                     return
         except queue.Empty:
             pass
-        self.win.after(40, self._poll_cam)
+        self.win.after(25, self._poll_cam)
 
     def _verify_password(self) -> None:
         if self.authenticated or self._closed:

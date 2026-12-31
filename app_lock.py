@@ -786,7 +786,7 @@ class AppLockController:
             pass
         finally:
             if not self._exiting:
-                self.root.after(35, self._process_queue)
+                self.root.after(20, self._process_queue)
 
     def _ensure_watchdog_running(self) -> None:
         if self._exiting or not bool(self.store.get_setting("watchdog_enabled", True)):

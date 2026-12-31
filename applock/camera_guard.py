@@ -202,6 +202,7 @@ def scan_live_camera_processes(
     own_pid: int,
     check_dlls: bool = False,
     checked_idle_pids: Optional[set[int]] = None,
+    max_dll_checks: int = 8,
 ) -> list[tuple[str, str, str, bool, set[int]]]:
     """Fast CreateToolhelp32Snapshot scan for dedicated camera apps (and optional single-check DLL detection)."""
     if _kernel32 is None:
@@ -239,6 +240,10 @@ def scan_live_camera_processes(
             ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
     finally:
         _kernel32.CloseHandle(snap)
+
+    # Check highest PIDs (newest spawns) first and bound per-sweep work to avoid multi-second GIL stalls
+    if max_dll_checks > 0 and len(dll_candidates) > max_dll_checks:
+        dll_candidates = sorted(dll_candidates, key=lambda item: item[0], reverse=True)[:max_dll_checks]
 
     for pid, name in dll_candidates:
         try:
@@ -427,7 +432,7 @@ class CameraPrivacyGuard:
                 pass
         if killed_procs:
             try:
-                psutil.wait_procs(killed_procs, timeout=0.4)
+                psutil.wait_procs(killed_procs, timeout=0.18)
             except Exception:
                 pass
 
@@ -473,8 +478,8 @@ class CameraPrivacyGuard:
             return
 
         self._poll_count += 1
-        check_consent = (self._poll_count % 10 == 1)
-        check_dlls = (self._poll_count % 20 == 1)
+        check_consent = (self._poll_count % 3 == 1)
+        check_dlls = (self._poll_count % 6 == 1)
         if len(self._checked_idle_pids) > 500:
             self._checked_idle_pids = {p for p in self._checked_idle_pids if psutil.pid_exists(p)}
 
@@ -575,4 +580,4 @@ class CameraPrivacyGuard:
                 self._poll_once()
             except Exception:
                 pass
-            time.sleep(0.05)
+            time.sleep(0.15)
