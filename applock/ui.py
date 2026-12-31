@@ -841,13 +841,8 @@ class LockPromptDialog:
             if self._cam_stop.is_set():
                 return
             cap, first_frame = open_camera_with_frame(cam_idx)
-            if cap is None:
-                for alt in range(3):
-                    if alt == cam_idx:
-                        continue
-                    cap, first_frame = open_camera_with_frame(alt)
-                    if cap is not None:
-                        break
+            if cap is None and cam_idx != 0:
+                cap, first_frame = open_camera_with_frame(0)
             if cap is None:
                 self._push_cam(("error", "Could not access camera. Check permissions or use password."))
                 return

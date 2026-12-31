@@ -96,13 +96,12 @@ def is_applock_using_camera() -> bool:
 
 
 def open_camera_with_frame(index: int = 0) -> tuple[Optional[cv2.VideoCapture], Optional[np.ndarray]]:
-    """Open camera as fast as possible (MSMF MJPG -> MSMF -> DSHOW) and return (cap, first_frame)."""
+    """Open camera as fast as possible (MSMF MJPG -> DSHOW -> MSMF) and return (cap, first_frame)."""
     attempts = (
         [
             (cv2.CAP_MSMF, True),
-            (cv2.CAP_MSMF, False),
             (cv2.CAP_DSHOW, False),
-            (cv2.CAP_ANY, False),
+            (cv2.CAP_MSMF, False),
         ]
         if os.name == "nt"
         else [(cv2.CAP_ANY, False)]

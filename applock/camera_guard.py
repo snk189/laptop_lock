@@ -1,4 +1,4 @@
-"""Camera Privacy Guard: monitors Windows webcam access and prompts permission for any other app."""
+"""Camera Privacy Guard: fast webcam interception + permission gate for external apps."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import win32gui
 
 from .config_store import ConfigStore, normalize_exe_path
 from .face_auth import is_applock_using_camera
-from .guard import _query_cmdline_fast, _resume_pid, _suspend_pid
+from .guard import _PROCESSENTRY32W, TH32CS_SNAPPROCESS, _query_cmdline_fast, _query_exe_fast, _resume_pid, _suspend_pid
 
 CONSENT_WEBCAM_SUBKEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
 
@@ -47,8 +47,6 @@ BROWSER_EXE_BASES = {
     "vivaldi.exe",
 }
 
-# Dedicated camera/webcam apps that ALWAYS open the webcam when running
-# (crucial on Windows 11 24H2 where ConsentStore uses PersistedInDatabase=1 instead of LastUsedTimeStop=0)
 DEDICATED_CAMERA_EXE_NAMES = {
     "windowscamera.exe": "Windows Camera",
     "obs64.exe": "OBS Studio",
@@ -63,7 +61,6 @@ DEDICATED_CAMERA_EXE_NAMES = {
     "youcam.exe": "YouCam",
 }
 
-# Processes that legitimately preload MediaFoundation/FrameServer DLLs while idle (no active stream)
 IDLE_DLL_PRELOAD_EXEMPT = BROWSER_EXE_BASES | SYSTEM_CAMERA_EXEMPT_EXES | {
     "antigravity.exe",
     "code.exe",
@@ -110,6 +107,14 @@ def _get_process_package_family_name(pid: int) -> str:
         return ""
     finally:
         _kernel32.CloseHandle(h)
+
+
+def _is_pid_stopped(pid: int) -> bool:
+    """Return True if Windows UWP has suspended this closed/minimized app as a background tombstone."""
+    try:
+        return psutil.Process(pid).status() == psutil.STATUS_STOPPED
+    except Exception:
+        return False
 
 
 def _friendly_camera_name(app_key: str, exe_path: str, is_packaged: bool) -> str:
@@ -189,51 +194,73 @@ def scan_active_webcam_consumers() -> list[tuple[str, str, str, bool]]:
     return active
 
 
-def scan_live_camera_processes(own_pid: int, check_dlls: bool = False) -> list[tuple[str, str, str, bool, set[int]]]:
-    """Detect running dedicated camera apps (and optionally unknown processes loading capture DLLs)."""
+def scan_live_camera_processes(
+    own_pid: int,
+    check_dlls: bool = False,
+    checked_idle_pids: Optional[set[int]] = None,
+) -> list[tuple[str, str, str, bool, set[int]]]:
+    """Fast CreateToolhelp32Snapshot scan for dedicated camera apps (and optional single-check DLL detection)."""
+    if _kernel32 is None:
+        return []
     found_map: dict[str, tuple[str, str, bool, set[int]]] = {}
     applock_cam_busy = is_applock_using_camera()
 
-    for proc in psutil.process_iter(["pid", "name", "exe"]):
-        pid = int(proc.info.get("pid") or 0)
-        if pid <= 4 or pid == own_pid:
-            continue
-        name = (proc.info.get("name") or "").lower()
-        exe = proc.info.get("exe") or ""
-        if not name or not exe:
-            continue
-        if name in SYSTEM_CAMERA_EXEMPT_EXES:
-            continue
+    snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == -1 or not snap:
+        return []
 
-        if name in ("python.exe", "pythonw.exe"):
-            cmd = (_query_cmdline_fast(pid) or "").lower()
-            if "app_lock.py" in cmd or applock_cam_busy:
-                continue
+    dll_candidates: list[tuple[int, str]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        ok = _kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            pid = int(pe.th32ProcessID)
+            if pid > 4 and pid != own_pid:
+                name = pe.szExeFile.lower()
+                if name in DEDICATED_CAMERA_EXE_NAMES:
+                    if not _is_pid_stopped(pid):
+                        exe = _query_exe_fast(pid) or name
+                        pfn = _get_process_package_family_name(pid)
+                        app_key = pfn if pfn else normalize_exe_path(exe)
+                        is_pkg = bool(pfn)
+                        label = DEDICATED_CAMERA_EXE_NAMES[name]
+                        if app_key not in found_map:
+                            found_map[app_key] = (label, exe, is_pkg, set())
+                        found_map[app_key][3].add(pid)
+                elif check_dlls and name not in SYSTEM_CAMERA_EXEMPT_EXES and name not in IDLE_DLL_PRELOAD_EXEMPT:
+                    if checked_idle_pids is None or pid not in checked_idle_pids:
+                        if not (name in ("python.exe", "pythonw.exe") and applock_cam_busy):
+                            dll_candidates.append((pid, name))
+            ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        _kernel32.CloseHandle(snap)
 
-        is_dedicated = name in DEDICATED_CAMERA_EXE_NAMES
-        matched_dll = False
-        if not is_dedicated and check_dlls and name not in IDLE_DLL_PRELOAD_EXEMPT:
-            try:
-                loaded = {os.path.basename(m.path).lower() for m in proc.memory_maps()}
-                if all(d in loaded for d in CAPTURE_DLL_PAIR):
-                    matched_dll = True
-            except Exception:
-                pass
-
-        if not is_dedicated and not matched_dll:
-            continue
-
-        pfn = _get_process_package_family_name(pid)
-        if pfn:
-            app_key = pfn
-            is_pkg = True
-        else:
-            app_key = normalize_exe_path(exe)
-            is_pkg = False
-        label = DEDICATED_CAMERA_EXE_NAMES.get(name) or _friendly_camera_name(app_key, exe, is_pkg)
-        if app_key not in found_map:
-            found_map[app_key] = (label, exe, is_pkg, set())
-        found_map[app_key][3].add(pid)
+    for pid, name in dll_candidates:
+        try:
+            if name in ("python.exe", "pythonw.exe"):
+                if "app_lock.py" in (_query_cmdline_fast(pid) or "").lower():
+                    if checked_idle_pids is not None:
+                        checked_idle_pids.add(pid)
+                    continue
+            proc = psutil.Process(pid)
+            loaded = {os.path.basename(m.path).lower() for m in proc.memory_maps()}
+            if all(d in loaded for d in CAPTURE_DLL_PAIR):
+                exe = proc.exe() or name
+                pfn = _get_process_package_family_name(pid)
+                app_key = pfn if pfn else normalize_exe_path(exe)
+                is_pkg = bool(pfn)
+                label = _friendly_camera_name(app_key, exe, is_pkg)
+                if app_key not in found_map:
+                    found_map[app_key] = (label, exe, is_pkg, set())
+                found_map[app_key][3].add(pid)
+            elif checked_idle_pids is not None:
+                # Only mark checked if process has settled (>1.5s old) so fresh scripts can load cv2
+                if time.time() - proc.create_time() > 2.0:
+                    checked_idle_pids.add(pid)
+        except Exception:
+            if checked_idle_pids is not None:
+                checked_idle_pids.add(pid)
 
     return [(k, v[0], v[1], v[2], v[3]) for k, v in found_map.items()]
 
@@ -317,9 +344,10 @@ class CameraPrivacyGuard:
         self._thread: Optional[threading.Thread] = None
         self._poll_count = 0
 
-        # app_key -> last seen active monotonic timestamp (keeps session-allowed active until app exits camera)
         self._session_allowed: dict[str, float] = {}
+        self._recently_denied: dict[str, float] = {}
         self._pending: dict[str, CameraAccessEvent] = {}
+        self._checked_idle_pids: set[int] = set()
 
     def start(self) -> None:
         if self._running:
@@ -344,6 +372,7 @@ class CameraPrivacyGuard:
         with self._lock:
             evt = self._pending.pop(app_key, None)
             self._session_allowed[app_key] = time.monotonic()
+            self._recently_denied.pop(app_key, None)
         if evt is not None:
             for pid in evt.suspended_pids:
                 _resume_pid(pid)
@@ -355,6 +384,8 @@ class CameraPrivacyGuard:
             )
 
     def _kill_camera_event(self, evt: CameraAccessEvent) -> None:
+        if evt.is_packaged:
+            _close_uwp_camera_frame(evt.display_name)
         kill_pids = evt.capture_pids if evt.capture_pids else evt.pids
         for pid in evt.suspended_pids:
             if pid not in kill_pids:
@@ -367,12 +398,11 @@ class CameraPrivacyGuard:
                 psutil.Process(pid).kill()
             except Exception:
                 pass
-        if evt.is_packaged:
-            _close_uwp_camera_frame(evt.display_name)
 
     def resolve_deny(self, app_key: str, deny_always: bool = False) -> None:
         with self._lock:
             evt = self._pending.pop(app_key, None)
+            self._recently_denied[app_key] = time.monotonic() + 2.5
         if deny_always:
             self.store.add_camera_blocked_app(app_key)
         if evt is None:
@@ -407,16 +437,28 @@ class CameraPrivacyGuard:
     def _poll_once(self) -> None:
         if not self.is_guard_enabled() or not bool(self.store.get_setting("camera_privacy_guard", True)):
             return
+        # Never compete for CPU or camera when AppLock itself is scanning Face ID
+        if is_applock_using_camera():
+            return
+
         self._poll_count += 1
-        check_dlls = (self._poll_count % 4 == 1)
+        check_consent = (self._poll_count % 12 == 1)
+        check_dlls = (self._poll_count % 24 == 1)
+        if len(self._checked_idle_pids) > 500:
+            self._checked_idle_pids = {p for p in self._checked_idle_pids if psutil.pid_exists(p)}
 
         candidates: dict[str, tuple[str, str, bool, set[int], set[int]]] = {}
-        for app_key, label, exe_path, is_pkg in scan_active_webcam_consumers():
-            pids, cap_pids = _find_pids_for_consumer(app_key, exe_path, is_pkg, self._own_pid)
-            if pids:
-                candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
+        if check_consent:
+            for app_key, label, exe_path, is_pkg in scan_active_webcam_consumers():
+                pids, cap_pids = _find_pids_for_consumer(app_key, exe_path, is_pkg, self._own_pid)
+                if pids:
+                    candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
 
-        for app_key, label, exe_path, is_pkg, pids in scan_live_camera_processes(self._own_pid, check_dlls=check_dlls):
+        for app_key, label, exe_path, is_pkg, pids in scan_live_camera_processes(
+            self._own_pid,
+            check_dlls=check_dlls,
+            checked_idle_pids=self._checked_idle_pids,
+        ):
             if app_key not in candidates:
                 candidates[app_key] = (label, exe_path, is_pkg, pids, set())
             else:
@@ -431,13 +473,16 @@ class CameraPrivacyGuard:
                     self._session_allowed[k] = now
                 elif now - self._session_allowed[k] > 3.5:
                     self._session_allowed.pop(k, None)
+            for k in list(self._recently_denied):
+                if now >= self._recently_denied[k]:
+                    self._recently_denied.pop(k, None)
 
         to_prompt: list[CameraAccessEvent] = []
         for app_key, (display_name, exe_path, is_packaged, pids, cap_pids) in candidates.items():
             if self._is_exempt(app_key, exe_path, is_packaged):
                 continue
             with self._lock:
-                if app_key in self._session_allowed or app_key in self._pending:
+                if app_key in self._session_allowed or app_key in self._pending or app_key in self._recently_denied:
                     continue
 
             if not is_packaged and os.path.basename(exe_path).lower() in ("python.exe", "pythonw.exe"):
@@ -457,7 +502,6 @@ class CameraPrivacyGuard:
                 capture_pids=cap_pids,
             )
 
-            # Permanently denied apps ("Deny Always") are blocked immediately without prompting
             if self.store.is_camera_blocked(app_key):
                 self._kill_camera_event(evt)
                 self.store.log_event("camera_blocked_always", "camera", display_name, "auto_denied")
@@ -485,4 +529,4 @@ class CameraPrivacyGuard:
                 self._poll_once()
             except Exception:
                 pass
-            time.sleep(0.15)
+            time.sleep(0.025)

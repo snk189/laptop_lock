@@ -59,12 +59,14 @@ PROTECTED_EXE_NAMES = {
     "fontdrvhost.exe",
 }
 
-# Console/CLI interpreters: NEVER suspend headless background instances in 10ms _scan_processes;
-# only intercept interactive visible terminal windows in _check_hwnd.
+# Console/CLI interpreters & UWP prelaunch hosts: NEVER suspend headless/prelaunch PIDs in _scan_processes;
+# only intercept interactive visible windows in _check_hwnd.
 HEADLESS_CLI_NAMES = {
     "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
+    "windowsterminal.exe",
+    "wt.exe",
     "taskkill.exe",
     "schtasks.exe",
     "sc.exe",
