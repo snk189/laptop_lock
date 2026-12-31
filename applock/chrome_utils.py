@@ -211,6 +211,18 @@ def get_window_app_user_model_props(hwnd: int) -> dict[str, str]:
     return result
 
 
+def is_chrome_relaunch_command(cmd: str) -> bool:
+    """Return True if relaunch_command executes chrome.exe (handling spaces like 'Program Files')."""
+    if not cmd:
+        return False
+    cmd_s = cmd.strip()
+    if cmd_s.startswith('"'):
+        exe_part = cmd_s[1:].split('"', 1)[0].lower()
+    else:
+        exe_part = cmd_s.split(" ", 1)[0].lower()
+    return os.path.basename(exe_part) == "chrome.exe"
+
+
 def get_chrome_profile_for_hwnd(hwnd: int, known_profiles: Optional[set[str]] = None) -> Optional[str]:
     """Determine the exact Google Chrome profile directory (e.g. 'Default', 'Profile 12').
 
@@ -221,9 +233,7 @@ def get_chrome_profile_for_hwnd(hwnd: int, known_profiles: Optional[set[str]] = 
     aumid = props.get("aumid", "")
 
     if cmd:
-        # Must actually launch chrome.exe (not comet.exe / msedge.exe / brave.exe)
-        exe_part = cmd.strip().lstrip('"').split('"', 1)[0].split(" ", 1)[0].lower()
-        if not exe_part.endswith("chrome.exe"):
+        if not is_chrome_relaunch_command(cmd):
             return None
         pdir = parse_profile_dir_from_command(cmd)
         if pdir:

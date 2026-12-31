@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from applock.chrome_utils import (
     discover_chrome_profiles,
     get_last_used_chrome_profile,
+    is_chrome_relaunch_command,
     parse_profile_dir_from_command,
 )
 from applock.ifeo import IFEO_BLOCKLIST, build_ifeo_debugger_cmd, launch_bypassing_ifeo
@@ -107,6 +108,9 @@ class TestAppLockCore(unittest.TestCase):
             parse_profile_dir_from_command(r'"C:\Program Files\Google\Chrome\Application\chrome.exe" --guest'),
             "__guest__",
         )
+        self.assertTrue(is_chrome_relaunch_command(r'"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default'))
+        self.assertFalse(is_chrome_relaunch_command(r'"C:\Users\X\AppData\Local\Perplexity\Comet\Application\comet.exe" --profile-directory=Default'))
+        self.assertFalse(is_chrome_relaunch_command(r'"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --profile-directory=Default'))
         profiles = discover_chrome_profiles()
         self.assertGreater(len(profiles), 0)
         last_used = get_last_used_chrome_profile()
