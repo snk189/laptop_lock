@@ -1,4 +1,4 @@
-"""Encrypted configuration, Argon2id password hashing, DPAPI storage, and audit log."""
+"""Encrypted configuration (AES-256-GCM + Windows DPAPI), Argon2id password & security-answer hashing."""
 
 from __future__ import annotations
 
@@ -11,38 +11,54 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError, VerificationError, InvalidHashError
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 _PH = PasswordHasher(time_cost=2, memory_cost=65536, parallelism=2)
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AppLockGuard"
 CONFIG_FILE = DATA_DIR / "config.dpapi"
-AUDIT_FILE = DATA_DIR / "audit.jsonl"
+KEY_FILE = DATA_DIR / "master.key.dpapi"
+AUDIT_FILE = DATA_DIR / "audit.enc"
+
+_MAGIC_V2 = b"APLK2"
+_AAD_CONFIG = b"AppLockGuard::Config::v2"
+_AAD_AUDIT = b"AppLockGuard::Audit::v2"
+
+DEFAULT_SECURITY_QUESTIONS = [
+    "What was the name of your first pet?",
+    "What city were you born in?",
+    "What was your childhood nickname?",
+    "What is your favorite teacher's last name?",
+    "What was the model of your first phone?",
+]
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "version": 1,
+    "version": 2,
     "master_password_hash": None,
+    "security_question": "",
+    "security_answer_hash": None,
     "ipc_secret": None,
     "settings": {
         "camera_index": 0,
-        "camera_preference": "auto",  # auto | index
-        "face_threshold": 0.42,       # SFace cosine similarity threshold (higher = stricter, typical 0.36-0.45)
-        "require_liveness": True,     # Require blink or subtle head motion during Face ID
+        "face_threshold": 0.42,
+        "require_liveness": True,
         "liveness_mode": "blink_or_turn",  # blink_or_turn | motion | off
-        "poll_interval_ms": 60,
-        "relock_on_minimize": False,  # Also re-lock when an unlocked window is minimized
+        "poll_interval_ms": 50,
+        "process_poll_ms": 20,
+        "relock_on_minimize": False,
         "start_with_windows": False,
         "guard_enabled": True,
         "max_failed_attempts": 5,
     },
     # Encoded SFace 128-d L2-normalized embeddings (no raw photos stored)
     "face_embeddings": [],
-    # profile_dir -> {display_name, password_hash, enabled, allow_face_id, allow_master_fallback, mode}
+    # profile_dir -> {display_name, password_hash, enabled, allow_face_id, allow_master_fallback}
     "chrome_profiles": {},
-    # normalized_exe_path -> {display_name, exe_path, password_hash, enabled, allow_face_id, allow_master_fallback, mode}
+    # normalized_exe_path -> {display_name, exe_path, password_hash, enabled, allow_face_id, allow_master_fallback}
     "apps": {},
     # Shortcut backup metadata so originals can always be restored
     "shortcut_backups": {},
@@ -80,7 +96,7 @@ if _crypt32 is not None:
     _kernel32.LocalFree.restype = ctypes.c_void_p
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
-_ENTROPY = b"AppLockGuard::v1::DPAPI::Entropy"
+_ENTROPY = b"AppLockGuard::v2::DPAPI::Entropy"
 
 
 def dpapi_encrypt(plaintext: bytes) -> bytes:
@@ -93,7 +109,7 @@ def dpapi_encrypt(plaintext: bytes) -> bytes:
     ent_blob = _DATA_BLOB(len(_ENTROPY), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = _DATA_BLOB()
     ok = _crypt32.CryptProtectData(
-        ctypes.byref(in_blob), "AppLockGuard Config", ctypes.byref(ent_blob),
+        ctypes.byref(in_blob), "AppLockGuard", ctypes.byref(ent_blob),
         None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob),
     )
     if not ok:
@@ -104,14 +120,14 @@ def dpapi_encrypt(plaintext: bytes) -> bytes:
         _kernel32.LocalFree(out_blob.pbData)
 
 
-def dpapi_decrypt(ciphertext: bytes) -> bytes:
+def dpapi_decrypt(ciphertext: bytes, entropy: bytes = _ENTROPY) -> bytes:
     """Decrypt bytes previously encrypted by dpapi_encrypt."""
     if _crypt32 is None:
         return ciphertext
     in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
-    ent_buf = ctypes.create_string_buffer(_ENTROPY, len(_ENTROPY))
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
     in_blob = _DATA_BLOB(len(ciphertext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
-    ent_blob = _DATA_BLOB(len(_ENTROPY), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
+    ent_blob = _DATA_BLOB(len(entropy), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = _DATA_BLOB()
     ok = _crypt32.CryptUnprotectData(
         ctypes.byref(in_blob), None, ctypes.byref(ent_blob),
@@ -125,8 +141,23 @@ def dpapi_decrypt(ciphertext: bytes) -> bytes:
         _kernel32.LocalFree(out_blob.pbData)
 
 
+def _aead_encrypt(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
+    nonce = os.urandom(12)
+    ct = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return _MAGIC_V2 + nonce + ct
+
+
+def _aead_decrypt(key: bytes, blob: bytes, aad: bytes) -> bytes:
+    if not blob.startswith(_MAGIC_V2) or len(blob) < len(_MAGIC_V2) + 12 + 16:
+        raise ValueError("Invalid AES-256-GCM envelope")
+    nonce_start = len(_MAGIC_V2)
+    nonce = blob[nonce_start:nonce_start + 12]
+    ct = blob[nonce_start + 12:]
+    return AESGCM(key).decrypt(nonce, ct, aad)
+
+
 # ---------------------------------------------------------------------------
-# Password hashing helpers (Argon2id)
+# Password & security-answer hashing helpers (Argon2id)
 # ---------------------------------------------------------------------------
 
 def hash_password(password: str) -> str:
@@ -142,6 +173,10 @@ def verify_password(password: str, password_hash: Optional[str]) -> bool:
         return _PH.verify(password_hash, password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
+
+
+def _normalize_answer(answer: str) -> str:
+    return " ".join(answer.strip().lower().split())
 
 
 def normalize_exe_path(path: str) -> str:
@@ -161,14 +196,54 @@ class LockRule:
 
 
 class ConfigStore:
-    """Thread-safe DPAPI-encrypted configuration manager."""
+    """Thread-safe AES-256-GCM + DPAPI-encrypted configuration manager."""
 
-    def __init__(self, path: Path = CONFIG_FILE, audit_path: Path = AUDIT_FILE):
+    def __init__(
+        self,
+        path: Path = CONFIG_FILE,
+        audit_path: Path = AUDIT_FILE,
+        key_path: Optional[Path] = None,
+    ):
         self.path = Path(path)
         self.audit_path = Path(audit_path)
+        self.key_path = Path(key_path) if key_path else (self.path.parent / "master.key.dpapi")
         self._lock = threading.RLock()
+        self._aes_key: bytes = self._load_or_create_key()
         self._data: dict[str, Any] = self._load_unlocked()
         self._fail_state: dict[str, tuple[int, float]] = {}  # key -> (fails, locked_until_ts)
+        self._generation: int = 0
+        self._change_callbacks: list[Callable[[], None]] = []
+
+    def _load_or_create_key(self) -> bytes:
+        if self.key_path.is_file():
+            raw = self.key_path.read_bytes()
+            key = dpapi_decrypt(raw)
+            if len(key) == 32:
+                return key
+        key = AESGCM.generate_key(bit_length=256)
+        self.key_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.key_path.with_suffix(".tmp")
+        tmp.write_bytes(dpapi_encrypt(key))
+        os.replace(tmp, self.key_path)
+        return key
+
+    def add_change_listener(self, cb: Callable[[], None]) -> None:
+        with self._lock:
+            self._change_callbacks.append(cb)
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def _notify_changed(self) -> None:
+        self._generation += 1
+        cbs = list(self._change_callbacks)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _deep_copy_default(self) -> dict[str, Any]:
         return json.loads(json.dumps(DEFAULT_CONFIG))
@@ -179,14 +254,18 @@ class ConfigStore:
             data["ipc_secret"] = secrets.token_hex(24)
             return data
         raw = self.path.read_bytes()
-        try:
-            decrypted = dpapi_decrypt(raw)
+        parsed: dict[str, Any]
+        if raw.startswith(_MAGIC_V2):
+            plaintext = _aead_decrypt(self._aes_key, raw, _AAD_CONFIG)
+            parsed = json.loads(plaintext.decode("utf-8"))
+        else:
+            # Backward compatibility for v1 DPAPI-only configs (auto-upgrades on save)
+            try:
+                decrypted = dpapi_decrypt(raw, entropy=b"AppLockGuard::v1::DPAPI::Entropy")
+            except Exception:
+                decrypted = dpapi_decrypt(raw)
             parsed = json.loads(decrypted.decode("utf-8"))
-        except Exception as exc:
-            raise RuntimeError(
-                f"Failed to decrypt AppLock config at {self.path}. "
-                f"Ensure you are running under the same Windows account. ({exc})"
-            ) from exc
+
         merged = self._deep_copy_default()
         for k, v in parsed.items():
             if k == "settings" and isinstance(v, dict):
@@ -200,17 +279,20 @@ class ConfigStore:
     def reload(self) -> None:
         with self._lock:
             self._data = self._load_unlocked()
+            self._generation += 1
 
     def save(self) -> None:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._data["version"] = 2
             payload = json.dumps(self._data, indent=2).encode("utf-8")
-            encrypted = dpapi_encrypt(payload)
+            encrypted = _aead_encrypt(self._aes_key, payload, _AAD_CONFIG)
             tmp = self.path.with_suffix(".dpapi.tmp")
             tmp.write_bytes(encrypted)
             os.replace(tmp, self.path)
+            self._notify_changed()
 
-    # --- Master setup ---
+    # --- Master setup & Security Reset Question ---
     @property
     def is_initialized(self) -> bool:
         with self._lock:
@@ -231,6 +313,32 @@ class ConfigStore:
     def verify_master_password(self, password: str) -> bool:
         with self._lock:
             return verify_password(password, self._data.get("master_password_hash"))
+
+    @property
+    def has_security_question(self) -> bool:
+        with self._lock:
+            return bool(self._data.get("security_question") and self._data.get("security_answer_hash"))
+
+    def get_security_question(self) -> str:
+        with self._lock:
+            return str(self._data.get("security_question") or "")
+
+    def set_security_question(self, question: str, answer: str) -> None:
+        q = question.strip()
+        norm_a = _normalize_answer(answer)
+        if not q:
+            raise ValueError("Security question cannot be empty.")
+        if len(norm_a) < 2:
+            raise ValueError("Security answer must be at least 2 characters.")
+        with self._lock:
+            self._data["security_question"] = q
+            self._data["security_answer_hash"] = hash_password(norm_a)
+            self.save()
+
+    def verify_security_answer(self, answer: str) -> bool:
+        norm_a = _normalize_answer(answer)
+        with self._lock:
+            return verify_password(norm_a, self._data.get("security_answer_hash"))
 
     # --- Settings ---
     def get_setting(self, key: str, default: Any = None) -> Any:
@@ -395,11 +503,9 @@ class ConfigStore:
 
     # --- Verification + rate limiting ---
     def check_cooldown(self, key: str) -> float:
-        """Returns remaining cooldown seconds (0 if allowed to try)."""
         with self._lock:
             _, locked_until = self._fail_state.get(key, (0, 0.0))
-            rem = locked_until - time.monotonic()
-            return max(0.0, rem)
+            return max(0.0, locked_until - time.monotonic())
 
     def record_auth_result(self, key: str, success: bool) -> float:
         with self._lock:
@@ -438,7 +544,26 @@ class ConfigStore:
             self._data.get("shortcut_backups", {}).pop(lnk_path, None)
             self.save()
 
-    # --- Audit log ---
+    # --- Encrypted Audit Log (AES-256-GCM) ---
+    def _read_audit_list_unlocked(self) -> list[dict[str, str]]:
+        if not self.audit_path.exists():
+            return []
+        try:
+            raw = self.audit_path.read_bytes()
+            plain = _aead_decrypt(self._aes_key, raw, _AAD_AUDIT)
+            data = json.loads(plain.decode("utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _write_audit_list_unlocked(self, entries: list[dict[str, str]]) -> None:
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        trimmed = entries[-300:]
+        enc = _aead_encrypt(self._aes_key, json.dumps(trimmed).encode("utf-8"), _AAD_AUDIT)
+        tmp = self.audit_path.with_suffix(".enc.tmp")
+        tmp.write_bytes(enc)
+        os.replace(tmp, self.audit_path)
+
     def log_event(self, event: str, target_kind: str, target_name: str, method: str = "") -> None:
         entry = {
             "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -448,31 +573,22 @@ class ConfigStore:
             "method": method,
         }
         try:
-            self.audit_path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock:
-                with self.audit_path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry) + "\n")
+                entries = self._read_audit_list_unlocked()
+                entries.append(entry)
+                self._write_audit_list_unlocked(entries)
         except Exception:
             pass
 
     def read_audit_log(self, limit: int = 120) -> list[dict[str, str]]:
-        if not self.audit_path.exists():
-            return []
-        try:
-            lines = self.audit_path.read_text(encoding="utf-8").splitlines()
-            out = []
-            for line in lines[-limit:]:
-                try:
-                    out.append(json.loads(line))
-                except Exception:
-                    continue
-            return list(reversed(out))
-        except Exception:
-            return []
+        with self._lock:
+            entries = self._read_audit_list_unlocked()
+            return list(reversed(entries[-limit:]))
 
     def clear_audit_log(self) -> None:
-        try:
-            if self.audit_path.exists():
-                self.audit_path.unlink()
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                if self.audit_path.exists():
+                    self.audit_path.unlink()
+            except Exception:
+                pass

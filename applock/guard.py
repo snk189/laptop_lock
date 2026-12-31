@@ -1,15 +1,14 @@
-"""Real-time Windows Guard for locking Chrome profiles (per profile!) and laptop apps.
+"""Real-time Windows Guard: 20ms process-spawn suspend + WinEvent Chrome profile cloaking.
 
-How it works:
-1. Installs WinEvent hooks (CREATE / SHOW / FOREGROUND / NAMECHANGE) + fast fallback polling.
-2. Uses IPropertyStore RelaunchCommand to identify the exact Chrome profile directory in <0.5 ms
-   even when Chrome is already running and the user switches profiles internally.
-3. Immediately hides (SW_HIDE) any unauthorized window before content can be used.
-   For standalone apps (not Chrome's shared browser process), also suspends threads while locked.
-4. On Unlock: resumes/shows windows and keeps session unlocked ONLY while those windows stay open.
-   Closing the app/profile (or Lock All Now) immediately clears the session so next open prompts again.
-5. On Cancel/Close: closes that specific Chrome profile window (WM_CLOSE) or terminates the app so
-   it never opens without unlocking.
+How it prevents locked apps/profiles from ever opening before unlock:
+1. 20ms CreateToolhelp32Snapshot process watcher catches newly spawned locked .exe processes
+   and immediately suspends them (NtSuspendProcess) BEFORE they create a window (0ms flash!).
+2. WinEvent hooks (CREATE / SHOW / FOREGROUND / NAMECHANGE) + 50ms window poller catch
+   Chrome profile windows (via IPropertyStore RelaunchCommand) even when Chrome is already
+   running, and immediately cloak + SW_HIDE them before interaction.
+3. Unlocks last ONLY for that open session; closing all windows of that app/profile (or clicking
+   Lock All Now) clears the session so the very next open prompts again.
+4. On Cancel/Close: closes the Chrome profile window (WM_CLOSE) or terminates the app process.
 """
 
 from __future__ import annotations
@@ -30,7 +29,6 @@ import win32process
 from .chrome_utils import get_chrome_profile_for_hwnd
 from .config_store import ConfigStore, LockRule, normalize_exe_path
 
-# WinEvent constants
 EVENT_SYSTEM_FOREGROUND = 0x0003
 EVENT_OBJECT_CREATE = 0x8000
 EVENT_OBJECT_SHOW = 0x8002
@@ -38,7 +36,12 @@ EVENT_OBJECT_NAMECHANGE = 0x800C
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 
-# Safety blocklist: never lock critical Windows core processes or ourselves
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_SUSPEND_RESUME = 0x0800
+PROCESS_TERMINATE = 0x0001
+DWMWA_CLOAK = 13
+
 PROTECTED_EXE_NAMES = {
     "winlogon.exe",
     "csrss.exe",
@@ -52,9 +55,71 @@ PROTECTED_EXE_NAMES = {
     "fontdrvhost.exe",
 }
 
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD),
+        ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", wt.LONG),
+        ("dwFlags", wt.DWORD),
+        ("szExeFile", wt.WCHAR * 260),
+    ]
+
+
 _ntdll = ctypes.windll.ntdll if os.name == "nt" else None
 _kernel32 = ctypes.windll.kernel32 if os.name == "nt" else None
-PROCESS_SUSPEND_RESUME = 0x0800
+_dwmapi = getattr(ctypes.windll, "dwmapi", None) if os.name == "nt" else None
+
+if _kernel32 is not None:
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    _kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32FirstW.restype = wt.BOOL
+    _kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32NextW.restype = wt.BOOL
+    _kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    _kernel32.CloseHandle.restype = wt.BOOL
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD),
+    ]
+    _kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+
+
+def _cloak_hwnd(hwnd: int, cloak: bool) -> None:
+    if _dwmapi is None or not hwnd:
+        return
+    try:
+        val = ctypes.c_int(1 if cloak else 0)
+        _dwmapi.DwmSetWindowAttribute(
+            wt.HWND(hwnd), DWMWA_CLOAK, ctypes.byref(val), ctypes.sizeof(val)
+        )
+    except Exception:
+        pass
+
+
+def _hide_hwnd(hwnd: int) -> None:
+    _cloak_hwnd(hwnd, True)
+    try:
+        win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
+    except Exception:
+        pass
+
+
+def _show_hwnd(hwnd: int) -> None:
+    _cloak_hwnd(hwnd, False)
+    try:
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    except Exception:
+        pass
 
 
 def _suspend_pid(pid: int) -> bool:
@@ -81,7 +146,26 @@ def _resume_pid(pid: int) -> bool:
         _kernel32.CloseHandle(h)
 
 
+def _query_exe_fast(pid: int) -> Optional[str]:
+    if _kernel32 is None or pid <= 4:
+        return None
+    h = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        sz = wt.DWORD(512)
+        if _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return buf.value
+        return None
+    finally:
+        _kernel32.CloseHandle(h)
+
+
 def get_process_exe_path(pid: int) -> Optional[str]:
+    p = _query_exe_fast(pid)
+    if p:
+        return p
     if pid <= 4:
         return None
     try:
@@ -90,7 +174,14 @@ def get_process_exe_path(pid: int) -> Optional[str]:
         return None
 
 
-def _is_real_toplevel_window(hwnd: int) -> bool:
+def _is_chrome_widget_hwnd(hwnd: int) -> bool:
+    try:
+        return win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"
+    except Exception:
+        return False
+
+
+def _is_real_toplevel_window(hwnd: int, is_chrome: bool = False) -> bool:
     if not hwnd or not win32gui.IsWindow(hwnd):
         return False
     try:
@@ -103,20 +194,14 @@ def _is_real_toplevel_window(hwnd: int) -> bool:
         ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
         if ex_style & win32con.WS_EX_TOOLWINDOW:
             return False
+        if is_chrome:
+            return True
         rect = win32gui.GetWindowRect(hwnd)
         w = rect[2] - rect[0]
         h = rect[3] - rect[1]
-        # Skip tiny invisible helper windows (keep minimized windows which report small coords!)
-        if not win32gui.IsIconic(hwnd) and (w < 120 or h < 80):
+        if not win32gui.IsIconic(hwnd) and (w < 100 or h < 70):
             return False
         return True
-    except Exception:
-        return False
-
-
-def _is_cloaked_chrome_window(hwnd: int) -> bool:
-    try:
-        return win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"
     except Exception:
         return False
 
@@ -132,7 +217,7 @@ class PendingLock:
 
 
 class AppLockGuard:
-    """Monitors top-level windows and enforces per-Chrome-profile and per-app locking."""
+    """Monitors process creation + top-level windows to block locked apps & Chrome profiles."""
 
     def __init__(
         self,
@@ -145,20 +230,44 @@ class AppLockGuard:
         self._lock = threading.RLock()
         self._running = False
         self._enabled = bool(store.get_setting("guard_enabled", True))
+
         self._poll_thread: Optional[threading.Thread] = None
+        self._proc_thread: Optional[threading.Thread] = None
         self._hook_thread: Optional[threading.Thread] = None
         self._hook_thread_id: int = 0
 
-        # Active unlocked sessions: session_id -> set of hwnds belonging to that unlocked open
-        self._unlocked_sessions: dict[str, set[int]] = {}
-        # Pre-authorized launch tickets from gate shortcuts: session_id -> expiry monotonic timestamp
+        # Cached rules (auto-refreshed whenever ConfigStore saves)
+        self._chrome_rules: dict[str, LockRule] = {}
+        self._app_rules: dict[str, LockRule] = {}
+        self._app_basenames: set[str] = set()
+        self._refresh_rule_cache()
+        self.store.add_change_listener(self._refresh_rule_cache)
+
+        # Active unlocked sessions:
+        #   chrome -> set of hwnds
+        #   app    -> {"hwnds": set[int], "pids": set[int]}
+        self._unlocked_chrome: dict[str, set[int]] = {}
+        self._unlocked_apps: dict[str, dict[str, set[int]]] = {}
+
+        # Pre-authorized tickets (session_id -> expiry monotonic timestamp)
         self._allow_tickets: dict[str, float] = {}
-        # Currently hidden & awaiting password/face unlock: session_id -> PendingLock
+        # Currently blocked & awaiting unlock (session_id -> PendingLock)
         self._pending: dict[str, PendingLock] = {}
-        # Windows we closed/cancelled briefly ignored while WM_CLOSE finishes (hwnd -> expiry)
+        # Brief ignore while WM_CLOSE finishes (hwnd -> expiry)
         self._closing_hwnds: dict[int, float] = {}
-        # Pid -> (exe_path, norm_exe, expiry) cache to keep scanning sub-millisecond
+        # Brief ignore while terminated PIDs exit (pid -> expiry)
+        self._terminating_pids: dict[int, float] = {}
+        # Pid -> (exe_path, norm_exe, expiry)
         self._pid_cache: dict[int, tuple[str, str, float]] = {}
+
+    def _refresh_rule_cache(self) -> None:
+        chrome = {r.key: r for r in self.store.list_chrome_rules() if r.enabled}
+        apps = {r.key: r for r in self.store.list_app_rules() if r.enabled}
+        bases = {os.path.basename(r.exe_path or r.key).lower() for r in apps.values()}
+        with self._lock:
+            self._chrome_rules = chrome
+            self._app_rules = apps
+            self._app_basenames = bases
 
     @property
     def is_enabled(self) -> bool:
@@ -169,33 +278,40 @@ class AppLockGuard:
         with self._lock:
             self._enabled = bool(enabled)
             if not enabled:
-                # Safely restore anything currently hidden/suspended when guard is paused
                 self._release_all_pending_unlocked()
         self.store.update_settings({"guard_enabled": bool(enabled)})
 
+    def is_session_unlocked(self, kind: str, key: str) -> bool:
+        norm = normalize_exe_path(key) if kind == "app" else key
+        sid = f"{kind}:{norm}"
+        with self._lock:
+            if kind == "chrome":
+                return sid in self._unlocked_chrome
+            return sid in self._unlocked_apps
+
     def grant_allow_ticket(self, kind: str, key: str, ttl_seconds: float = 20.0) -> None:
-        norm_key = normalize_exe_path(key) if kind == "app" else key
-        sid = f"{kind}:{norm_key}"
+        norm = normalize_exe_path(key) if kind == "app" else key
+        sid = f"{kind}:{norm}"
         with self._lock:
             self._allow_tickets[sid] = time.monotonic() + ttl_seconds
 
     def lock_all_now(self) -> int:
-        """Clear all unlocked sessions and re-scan so open locked windows hide immediately."""
+        """Clear all unlocked sessions and immediately lock/hide open protected apps & Chrome profiles."""
         with self._lock:
-            count = len(self._unlocked_sessions)
-            self._unlocked_sessions.clear()
+            count = len(self._unlocked_chrome) + len(self._unlocked_apps)
+            self._unlocked_chrome.clear()
+            self._unlocked_apps.clear()
             self._allow_tickets.clear()
+        self._scan_processes()
         self._scan_windows()
         return count
-
-    def get_open_unlocked_count(self) -> int:
-        with self._lock:
-            return len(self._unlocked_sessions)
 
     def start(self) -> None:
         if self._running:
             return
         self._running = True
+        self._proc_thread = threading.Thread(target=self._proc_loop, name="AppLockProc", daemon=True)
+        self._proc_thread.start()
         self._poll_thread = threading.Thread(target=self._poll_loop, name="AppLockPoll", daemon=True)
         self._poll_thread.start()
         if os.name == "nt":
@@ -204,7 +320,6 @@ class AppLockGuard:
 
     def stop(self) -> None:
         self._running = False
-        # Always resume & show anything pending on clean shutdown so nothing gets stuck frozen!
         with self._lock:
             self._release_all_pending_unlocked()
         if self._hook_thread_id and os.name == "nt":
@@ -219,40 +334,34 @@ class AppLockGuard:
                 _resume_pid(pid)
             for hwnd in list(pend.hwnds):
                 if win32gui.IsWindow(hwnd):
-                    try:
-                        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-                    except Exception:
-                        pass
+                    _show_hwnd(hwnd)
         self._pending.clear()
 
     def resolve_unlock(self, session_id: str, method: str) -> None:
-        """Called by the UI after successful Password or Face ID authentication."""
+        """Called after successful Password or strict Camera Face ID authentication."""
         with self._lock:
             pend = self._pending.pop(session_id, None)
             if not pend:
                 self._allow_tickets[session_id] = time.monotonic() + 15.0
                 return
             hwnds = set(pend.hwnds)
-            pids = set(pend.suspended_pids)
-            # Mark unlocked session BEFORE showing so the hook doesn't re-hide it!
-            self._unlocked_sessions[session_id] = hwnds
-            self._allow_tickets[session_id] = time.monotonic() + 8.0
+            all_pids = set(pend.pids)
+            susp_pids = set(pend.suspended_pids)
             rule = pend.rule
+            if rule.kind == "chrome":
+                self._unlocked_chrome[session_id] = hwnds
+            else:
+                self._unlocked_apps[session_id] = {"hwnds": hwnds, "pids": all_pids}
+            self._allow_tickets[session_id] = time.monotonic() + 8.0
 
-        for pid in pids:
+        for pid in susp_pids:
             _resume_pid(pid)
 
-        # Bring all windows of this unlocked item back cleanly
         last_hwnd = 0
         for hwnd in hwnds:
             if win32gui.IsWindow(hwnd):
-                try:
-                    win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-                    if win32gui.IsIconic(hwnd):
-                        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-                    last_hwnd = hwnd
-                except Exception:
-                    pass
+                _show_hwnd(hwnd)
+                last_hwnd = hwnd
         if last_hwnd:
             try:
                 win32gui.SetForegroundWindow(last_hwnd)
@@ -262,79 +371,75 @@ class AppLockGuard:
         self.store.log_event("unlocked", rule.kind, rule.display_name, method)
 
     def resolve_cancel(self, session_id: str, reason: str = "cancelled") -> None:
-        """Called by the UI when user cancels or closes the lock prompt. Prevents opening!"""
+        """Called when user cancels or closes lock prompt. Prevents app/profile from opening."""
         with self._lock:
             pend = self._pending.pop(session_id, None)
             if not pend:
                 return
             hwnds = set(pend.hwnds)
             pids = set(pend.pids)
-            suspended = set(pend.suspended_pids)
+            susp = set(pend.suspended_pids)
             rule = pend.rule
             now = time.monotonic()
             for h in hwnds:
-                self._closing_hwnds[h] = now + 3.0
+                self._closing_hwnds[h] = now + 4.0
+            for p in pids:
+                self._terminating_pids[p] = now + 4.0
 
-        # Resume first so WM_CLOSE can be processed
-        for pid in suspended:
-            _resume_pid(pid)
-
-        for hwnd in hwnds:
-            if win32gui.IsWindow(hwnd):
-                try:
-                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                except Exception:
-                    pass
-
-        # For standalone apps (NOT Chrome's shared browser process), enforce termination if still alive
         if rule.kind == "app" and pids:
-            threading.Thread(
-                target=self._ensure_app_closed,
-                args=(pids, hwnds),
-                daemon=True,
-            ).start()
-        elif rule.kind == "chrome" and hwnds:
-            # Ensure stubborn Chrome window closes without harming other profiles
-            threading.Thread(
-                target=self._ensure_chrome_hwnd_closed,
-                args=(hwnds,),
-                daemon=True,
-            ).start()
+            # Terminate immediately (even while suspended, or resume+terminate)
+            for pid in pids:
+                self._kill_pid_fast(pid)
+        else:
+            for pid in susp:
+                _resume_pid(pid)
+            for hwnd in hwnds:
+                if win32gui.IsWindow(hwnd):
+                    try:
+                        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                    except Exception:
+                        pass
+            if hwnds:
+                threading.Thread(
+                    target=self._ensure_chrome_hwnd_closed,
+                    args=(hwnds,),
+                    daemon=True,
+                ).start()
 
         self.store.log_event(reason, rule.kind, rule.display_name, "")
 
     @staticmethod
-    def _ensure_app_closed(pids: set[int], hwnds: set[int]) -> None:
-        time.sleep(0.8)
-        for pid in pids:
-            if pid <= 4 or pid == os.getpid():
-                continue
-            try:
-                p = psutil.Process(pid)
-                if p.is_running():
-                    p.terminate()
-            except Exception:
-                pass
-        time.sleep(0.5)
-        for pid in pids:
-            if pid <= 4 or pid == os.getpid():
-                continue
-            try:
-                p = psutil.Process(pid)
-                if p.is_running():
-                    p.kill()
-            except Exception:
-                pass
+    def _kill_pid_fast(pid: int) -> None:
+        if pid <= 4 or pid == os.getpid():
+            return
+        if _kernel32 is not None:
+            h = _kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if h:
+                try:
+                    if _kernel32.TerminateProcess(h, 1):
+                        return
+                finally:
+                    _kernel32.CloseHandle(h)
+        try:
+            _resume_pid(pid)
+            psutil.Process(pid).kill()
+        except Exception:
+            pass
 
     @staticmethod
     def _ensure_chrome_hwnd_closed(hwnds: set[int]) -> None:
-        time.sleep(1.0)
-        for hwnd in hwnds:
-            if win32gui.IsWindow(hwnd):
-                try:
-                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                except Exception:
-                    pass
+        for _ in range(3):
+            time.sleep(0.4)
+            still = False
+            for hwnd in hwnds:
+                if win32gui.IsWindow(hwnd):
+                    still = True
+                    try:
+                        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                    except Exception:
+                        pass
+            if not still:
+                break
 
     def _get_exe_cached(self, pid: int) -> tuple[str, str]:
         now = time.monotonic()
@@ -344,28 +449,117 @@ class AppLockGuard:
         exe = get_process_exe_path(pid) or ""
         norm = normalize_exe_path(exe) if exe else ""
         self._pid_cache[pid] = (exe, norm, now + 5.0)
-        if len(self._pid_cache) > 400:
+        if len(self._pid_cache) > 500:
             self._pid_cache = {k: v for k, v in self._pid_cache.items() if v[2] > now}
         return exe, norm
 
-    def _check_hwnd(self, hwnd: int, chrome_rules: dict[str, LockRule], app_rules: dict[str, LockRule]) -> None:
+    # --- 20ms Process-Creation Blocker (prevents 1s app flash!) ---
+    def _scan_processes(self) -> None:
+        if _kernel32 is None:
+            return
+        with self._lock:
+            if not self._enabled or not self._app_rules:
+                return
+            app_rules = dict(self._app_rules)
+            basenames = set(self._app_basenames)
+
+        snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == -1 or not snap:
+            return
+
+        matches: list[tuple[int, str, LockRule]] = []
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(pe)
+            ok = _kernel32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                pid = int(pe.th32ProcessID)
+                if pid > 4 and pid != self._own_pid:
+                    base = pe.szExeFile.lower()
+                    if base in basenames and base not in PROTECTED_EXE_NAMES:
+                        exe, norm = self._get_exe_cached(pid)
+                        rule = app_rules.get(norm)
+                        if rule and rule.enabled:
+                            matches.append((pid, norm, rule))
+                ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            _kernel32.CloseHandle(snap)
+
+        if not matches:
+            return
+
+        now = time.monotonic()
+        prompts_to_fire: list[tuple[LockRule, str]] = []
+
+        with self._lock:
+            for pid, norm, rule in matches:
+                term_until = self._terminating_pids.get(pid, 0.0)
+                if term_until > now:
+                    continue
+                self._terminating_pids.pop(pid, None)
+
+                sid = f"app:{norm}"
+                sess = self._unlocked_apps.get(sid)
+                if sess is not None:
+                    sess["pids"].add(pid)
+                    continue
+
+                ticket_exp = self._allow_tickets.get(sid, 0.0)
+                if ticket_exp > now:
+                    self._unlocked_apps[sid] = {"hwnds": set(), "pids": {pid}}
+                    continue
+                elif ticket_exp > 0.0:
+                    self._allow_tickets.pop(sid, None)
+
+                pend = self._pending.get(sid)
+                if pend is None:
+                    pend = PendingLock(session_id=sid, rule=rule)
+                    self._pending[sid] = pend
+                    prompts_to_fire.append((rule, sid))
+
+                pend.pids.add(pid)
+                if pid not in pend.suspended_pids:
+                    if _suspend_pid(pid):
+                        pend.suspended_pids.add(pid)
+
+        for rule, sid in prompts_to_fire:
+            self.store.log_event("blocked", rule.kind, rule.display_name, "awaiting_auth")
+            try:
+                self.on_lock_required(rule, sid)
+            except Exception:
+                self.resolve_cancel(sid, reason="error")
+
+    def _proc_loop(self) -> None:
+        while self._running:
+            try:
+                if self.is_enabled:
+                    self._scan_processes()
+            except Exception:
+                pass
+            interval_ms = max(15, min(100, int(self.store.get_setting("process_poll_ms", 20))))
+            time.sleep(interval_ms / 1000.0)
+
+    # --- Window / Chrome-Profile Blocker ---
+    def _check_hwnd(self, hwnd: int) -> None:
         if not hwnd or not win32gui.IsWindow(hwnd):
             return
         now = time.monotonic()
         with self._lock:
             if not self._enabled:
                 return
+            chrome_rules = self._chrome_rules
+            app_rules = self._app_rules
+            if not chrome_rules and not app_rules:
+                return
             closing_until = self._closing_hwnds.get(hwnd)
             if closing_until:
                 if now < closing_until:
-                    try:
-                        win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
-                    except Exception:
-                        pass
+                    _hide_hwnd(hwnd)
                     return
                 self._closing_hwnds.pop(hwnd, None)
 
-        if not _is_real_toplevel_window(hwnd):
+        is_chrome_cls = _is_chrome_widget_hwnd(hwnd)
+        if not _is_real_toplevel_window(hwnd, is_chrome=is_chrome_cls):
             return
 
         try:
@@ -385,16 +579,14 @@ class AppLockGuard:
         rule: Optional[LockRule] = None
         session_id: Optional[str] = None
 
-        # 1. Chrome profile-level lock check (works even if Chrome is already running!)
-        if exe_base == "chrome.exe" and chrome_rules and _is_cloaked_chrome_window(hwnd):
+        if exe_base == "chrome.exe" and chrome_rules and is_chrome_cls:
             pdir = get_chrome_profile_for_hwnd(hwnd, set(chrome_rules.keys()))
             if pdir and pdir in chrome_rules:
                 rule = chrome_rules[pdir]
                 session_id = f"chrome:{pdir}"
             elif not pdir:
-                return  # Chrome profile picker or popup without profile dir
+                return
 
-        # 2. Normal Windows app lock check
         if rule is None and app_rules and norm_exe in app_rules:
             rule = app_rules[norm_exe]
             session_id = f"app:{norm_exe}"
@@ -402,25 +594,31 @@ class AppLockGuard:
         if rule is None or not rule.enabled or session_id is None:
             return
 
-        # Check active unlocked session or pre-launch allow ticket
         trigger_prompt = False
         with self._lock:
-            if session_id in self._unlocked_sessions:
-                self._unlocked_sessions[session_id].add(hwnd)
-                return
+            if rule.kind == "chrome":
+                if session_id in self._unlocked_chrome:
+                    self._unlocked_chrome[session_id].add(hwnd)
+                    return
+            else:
+                sess = self._unlocked_apps.get(session_id)
+                if sess is not None:
+                    sess["hwnds"].add(hwnd)
+                    sess["pids"].add(pid)
+                    return
 
             ticket_exp = self._allow_tickets.get(session_id, 0.0)
             if ticket_exp > now:
-                self._unlocked_sessions[session_id] = {hwnd}
+                if rule.kind == "chrome":
+                    self._unlocked_chrome[session_id] = {hwnd}
+                else:
+                    self._unlocked_apps[session_id] = {"hwnds": {hwnd}, "pids": {pid}}
                 return
             elif ticket_exp > 0.0:
                 self._allow_tickets.pop(session_id, None)
 
-            # UNAUTHORIZED! Immediately hide BEFORE returning!
-            try:
-                win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
-            except Exception:
-                pass
+            # UNAUTHORIZED -> cloak + SW_HIDE immediately!
+            _hide_hwnd(hwnd)
 
             pend = self._pending.get(session_id)
             if pend is None:
@@ -439,36 +637,37 @@ class AppLockGuard:
             try:
                 self.on_lock_required(rule, session_id)
             except Exception:
-                # Never leave an app stuck suspended/hidden if callback errors
                 self.resolve_cancel(session_id, reason="error")
 
     def _prune_sessions(self) -> None:
         relock_on_min = bool(self.store.get_setting("relock_on_minimize", False))
-        to_relock: list[tuple[str, set[int]]] = []
         with self._lock:
-            for sid, hwnds in list(self._unlocked_sessions.items()):
+            for sid, hwnds in list(self._unlocked_chrome.items()):
                 alive = {h for h in hwnds if win32gui.IsWindow(h)}
                 if not alive:
-                    # Every window of this profile/app closed -> MUST unlock again next time!
-                    self._unlocked_sessions.pop(sid, None)
+                    self._unlocked_chrome.pop(sid, None)
                     continue
-                if relock_on_min:
-                    all_min = all(win32gui.IsIconic(h) for h in alive)
-                    if all_min:
-                        self._unlocked_sessions.pop(sid, None)
-                        to_relock.append((sid, alive))
-                        continue
-                self._unlocked_sessions[sid] = alive
+                if relock_on_min and all(win32gui.IsIconic(h) for h in alive):
+                    self._unlocked_chrome.pop(sid, None)
+                    continue
+                self._unlocked_chrome[sid] = alive
 
-        # If minimized & relock_on_minimize is enabled, keep hidden until next focus?
-        # Leaving minimized means the moment the user clicks to restore it, SW_HIDE + prompt fires!
-        for sid, _ in to_relock:
-            pass
+            for sid, sess in list(self._unlocked_apps.items()):
+                alive_h = {h for h in sess["hwnds"] if win32gui.IsWindow(h)}
+                alive_p = {p for p in sess["pids"] if psutil.pid_exists(p)}
+                if not alive_p and not alive_h:
+                    self._unlocked_apps.pop(sid, None)
+                    continue
+                if relock_on_min and alive_h and all(win32gui.IsIconic(h) for h in alive_h):
+                    self._unlocked_apps.pop(sid, None)
+                    continue
+                sess["hwnds"] = alive_h
+                sess["pids"] = alive_p
 
     def _scan_windows(self) -> None:
-        chrome_rules = {r.key: r for r in self.store.list_chrome_rules() if r.enabled}
-        app_rules = {r.key: r for r in self.store.list_app_rules() if r.enabled}
-        if not chrome_rules and not app_rules:
+        with self._lock:
+            has_rules = bool(self._chrome_rules or self._app_rules)
+        if not has_rules:
             self._prune_sessions()
             return
 
@@ -484,7 +683,7 @@ class AppLockGuard:
             return
 
         for hwnd in hwnds:
-            self._check_hwnd(hwnd, chrome_rules, app_rules)
+            self._check_hwnd(hwnd)
 
         self._prune_sessions()
 
@@ -495,7 +694,7 @@ class AppLockGuard:
                     self._scan_windows()
             except Exception:
                 pass
-            interval_ms = max(35, min(250, int(self.store.get_setting("poll_interval_ms", 60))))
+            interval_ms = max(30, min(200, int(self.store.get_setting("poll_interval_ms", 50))))
             time.sleep(interval_ms / 1000.0)
 
     def _hook_loop(self) -> None:
@@ -516,17 +715,13 @@ class AppLockGuard:
         def _win_event_cb(hWinEventHook, event, hwnd, idObject, idChild, dwEventThread, dwmsEventTime):
             if not self._running or not self.is_enabled:
                 return
-            if idObject != 0 or not hwnd:  # OBJID_WINDOW == 0
+            if idObject != 0 or not hwnd:
                 return
             try:
-                chrome_rules = {r.key: r for r in self.store.list_chrome_rules() if r.enabled}
-                app_rules = {r.key: r for r in self.store.list_app_rules() if r.enabled}
-                if chrome_rules or app_rules:
-                    self._check_hwnd(int(hwnd), chrome_rules, app_rules)
+                self._check_hwnd(int(hwnd))
             except Exception:
                 pass
 
-        # Keep strong ref to callback so GC never frees it!
         self._win_event_cb_ref = WinEventProcType(_win_event_cb)
         flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
         hooks = [

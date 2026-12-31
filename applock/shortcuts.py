@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from .chrome_utils import find_chrome_exe, chrome_user_data_dir, parse_profile_dir_from_command
-from .config_store import ConfigStore
+from .config_store import ConfigStore, normalize_exe_path
 
 
 def _pythonw_exe() -> str:
@@ -161,6 +161,47 @@ def patch_existing_chrome_shortcuts(store: ConfigStore, app_entry: Path) -> list
                 working_dir=str(app_entry.parent),
                 icon_location=info["icon"],
                 description=info["description"] or f"AppLock Guard - {pdir}",
+            )
+            patched.append(lnk_str)
+    return patched
+
+
+def patch_existing_app_shortcuts(store: ConfigStore, app_entry: Path) -> list[str]:
+    """Wrap existing Desktop/Start Menu shortcuts pointing to locked .exe apps."""
+    locked_apps = {r.key: r for r in store.list_app_rules() if r.enabled}
+    if not locked_apps:
+        return []
+
+    search_roots = [
+        _desktop_dir(),
+        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+    ]
+    patched: list[str] = []
+    pw = _pythonw_exe()
+    backups = store.get_shortcut_backups()
+
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for lnk in root.rglob("*.lnk"):
+            lnk_str = str(lnk)
+            if lnk_str in backups:
+                continue
+            info = _read_lnk(lnk)
+            if not info or not info["target"]:
+                continue
+            norm = normalize_exe_path(info["target"])
+            if norm not in locked_apps:
+                continue
+            rule = locked_apps[norm]
+            store.save_shortcut_backup(lnk_str, info)
+            _create_lnk(
+                lnk_path=lnk,
+                target_exe=pw,
+                arguments=f'"{app_entry}" --launch-app "{rule.exe_path}"',
+                working_dir=str(app_entry.parent),
+                icon_location=info["icon"] or f"{rule.exe_path},0",
+                description=info["description"] or f"AppLock Guard - {rule.display_name}",
             )
             patched.append(lnk_str)
     return patched

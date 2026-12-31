@@ -1,0 +1,1795 @@
+"""Modern dark-mode Tkinter UI: LockPromptDialog, ShieldOverlay, FaceEnrollDialog, Security Reset, Dashboard."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+import psutil
+from PIL import Image, ImageTk
+
+from .chrome_utils import ChromeProfileInfo, discover_chrome_profiles
+from .config_store import (
+    DEFAULT_SECURITY_QUESTIONS,
+    ConfigStore,
+    LockRule,
+    normalize_exe_path,
+)
+from .face_auth import (
+    FaceEngine,
+    LivenessTracker,
+    list_cameras,
+    models_available,
+    open_camera,
+)
+from .guard import PROTECTED_EXE_NAMES
+from .shortcuts import (
+    create_app_gate_shortcut,
+    create_chrome_gate_shortcut,
+    patch_existing_app_shortcuts,
+    patch_existing_chrome_shortcuts,
+    restore_all_patched_shortcuts,
+)
+from .startup import is_autostart_enabled, set_autostart_enabled
+
+# ---------------------------------------------------------------------------
+# Color Palette
+# ---------------------------------------------------------------------------
+BG = "#0f141e"
+SURFACE = "#161d2b"
+SURFACE_ALT = "#1e293b"
+BORDER = "#2a3548"
+ACCENT = "#3b82f6"
+ACCENT_HOVER = "#2563eb"
+SUCCESS = "#10b981"
+DANGER = "#ef4444"
+WARNING = "#f59e0b"
+TEXT = "#f1f5f9"
+TEXT_MUTED = "#94a3b8"
+FONT = "Segoe UI"
+
+
+def enable_dpi_awareness() -> None:
+    if os.name == "nt":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def _autosize_and_center(win: tk.Toplevel | tk.Tk, min_w: int, min_h: int = 200) -> None:
+    win.update_idletasks()
+    sw = win.winfo_screenwidth()
+    sh = win.winfo_screenheight()
+    w = min(max(min_w, win.winfo_reqwidth()), int(sw * 0.92))
+    h = min(max(min_h, win.winfo_reqheight()), int(sh * 0.90))
+    x = max(0, (sw - w) // 2)
+    y = max(0, (sh - h) // 2)
+    win.geometry(f"{w}x{h}+{x}+{y}")
+
+
+def _force_foreground_focus(win: tk.Toplevel, focus_widget: Optional[tk.Widget] = None) -> None:
+    """Reliably transfer Windows OS keyboard focus to our prompt (never leak keys to Chrome/bg)."""
+    try:
+        win.deiconify()
+        win.lift()
+        win.attributes("-topmost", True)
+        if os.name == "nt":
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hwnd = win.winfo_id()
+            # Top-level frame hwnd (Tkinter winfo_id on Toplevel may be wrapper or direct)
+            parent_hwnd = user32.GetParent(hwnd)
+            target_hwnd = parent_hwnd if parent_hwnd else hwnd
+
+            fg_hwnd = user32.GetForegroundWindow()
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+            my_tid = kernel32.GetCurrentThreadId()
+
+            if fg_tid and fg_tid != my_tid:
+                user32.AttachThreadInput(fg_tid, my_tid, True)
+            try:
+                if user32.GetForegroundWindow() != target_hwnd:
+                    # Standard Alt key pulse lets a guard window take foreground cleanly
+                    VK_MENU = 0x12
+                    KEYEVENTF_EXTENDEDKEY = 0x0001
+                    KEYEVENTF_KEYUP = 0x0002
+                    user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0)
+                    user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+                user32.BringWindowToTop(target_hwnd)
+                user32.SetForegroundWindow(target_hwnd)
+                user32.SetActiveWindow(target_hwnd)
+            finally:
+                if fg_tid and fg_tid != my_tid:
+                    user32.AttachThreadInput(fg_tid, my_tid, False)
+
+        win.focus_force()
+        if focus_widget is not None:
+            focus_widget.focus_force()
+            if isinstance(focus_widget, tk.Entry):
+                focus_widget.icursor("end")
+    except Exception:
+        try:
+            win.focus_force()
+            if focus_widget is not None:
+                focus_widget.focus_set()
+        except Exception:
+            pass
+
+
+def _bind_submit(win: tk.Misc, fn: Callable[[], None], extra_widgets: tuple[tk.Widget, ...] = ()) -> None:
+    def _handler(_e=None):
+        fn()
+        return "break"
+
+    win.bind("<Return>", _handler)
+    win.bind("<KP_Enter>", _handler)
+    for w in extra_widgets:
+        w.bind("<Return>", _handler)
+        w.bind("<KP_Enter>", _handler)
+
+
+def _btn(
+    parent: tk.Widget,
+    text: str,
+    command: Callable[[], None],
+    bg: str = SURFACE_ALT,
+    fg: str = TEXT,
+    hover: Optional[str] = None,
+    padx: int = 14,
+    pady: int = 8,
+    font_size: int = 9,
+    bold: bool = False,
+) -> tk.Button:
+    weight = "bold" if bold else "normal"
+    b = tk.Button(
+        parent,
+        text=text,
+        command=command,
+        bg=bg,
+        fg=fg,
+        activebackground=hover or bg,
+        activeforeground=fg,
+        relief="flat",
+        bd=0,
+        cursor="hand2",
+        padx=padx,
+        pady=pady,
+        font=(FONT, font_size, weight),
+    )
+    if hover:
+        b.bind("<Enter>", lambda _e: b.config(bg=hover))
+        b.bind("<Leave>", lambda _e: b.config(bg=bg))
+    return b
+
+
+def _entry(parent: tk.Widget, show: str = "", width: int = 32) -> tk.Entry:
+    return tk.Entry(
+        parent,
+        show=show,
+        width=width,
+        bg=SURFACE_ALT,
+        fg=TEXT,
+        insertbackground=TEXT,
+        relief="flat",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=BORDER,
+        highlightcolor=ACCENT,
+        font=(FONT, 10),
+    )
+
+
+def _apply_ttk_theme(root: tk.Misc) -> None:
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure("TNotebook", background=BG, borderwidth=0)
+    style.configure(
+        "TNotebook.Tab",
+        background=SURFACE,
+        foreground=TEXT_MUTED,
+        padding=(16, 8),
+        font=(FONT, 9, "bold"),
+        borderwidth=0,
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", SURFACE_ALT)],
+        foreground=[("selected", TEXT)],
+    )
+    style.configure(
+        "Treeview",
+        background=SURFACE,
+        fieldbackground=SURFACE,
+        foreground=TEXT,
+        rowheight=30,
+        borderwidth=0,
+        font=(FONT, 9),
+    )
+    style.configure(
+        "Treeview.Heading",
+        background=SURFACE_ALT,
+        foreground=TEXT_MUTED,
+        relief="flat",
+        font=(FONT, 9, "bold"),
+        padding=(6, 6),
+    )
+    style.map("Treeview", background=[("selected", "#24344d")], foreground=[("selected", TEXT)])
+    style.configure("TCombobox", fieldbackground=SURFACE_ALT, background=SURFACE_ALT, foreground=TEXT)
+
+
+def _draw_frame_to_photo(frame_bgr: np.ndarray, obs, target_w: int, target_h: int) -> ImageTk.PhotoImage:
+    if frame_bgr.ndim == 2:
+        disp = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2BGR)
+    else:
+        disp = frame_bgr.copy()
+    disp = cv2.flip(disp, 1)
+    fh, fw = disp.shape[:2]
+    if obs is not None and obs.detected and obs.bbox is not None:
+        x, y, bw, bh = obs.bbox
+        mx = fw - (x + bw)
+        cv2.rectangle(disp, (mx, y), (mx + bw, y + bh), (129, 185, 16), 2)
+    rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
+    img = Image.fromarray(rgb)
+    img.thumbnail((target_w, target_h), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(img)
+
+
+# ---------------------------------------------------------------------------
+# Full-screen click-shield backdrop behind LockPromptDialog
+# ---------------------------------------------------------------------------
+
+class ShieldOverlay:
+    """Covers the desktop behind LockPromptDialog so clicks/keys cannot hit locked background windows."""
+
+    def __init__(self, parent: tk.Misc):
+        self.win = tk.Toplevel(parent)
+        self.win.overrideredirect(True)
+        self.win.configure(bg="#060910")
+        self.win.attributes("-topmost", True)
+        try:
+            self.win.attributes("-alpha", 0.82)
+        except Exception:
+            pass
+
+        # Cover full virtual screen (multi-monitor aware on Windows)
+        if os.name == "nt":
+            user32 = ctypes.windll.user32
+            vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+            vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+            vw = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+            vh = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+            self.win.geometry(f"{vw}x{vh}+{vx}+{vy}")
+        else:
+            self.win.geometry(f"{self.win.winfo_screenwidth()}x{self.win.winfo_screenheight()}+0+0")
+
+        tk.Label(
+            self.win,
+            text="AppLock Guard",
+            bg="#060910",
+            fg="#1e293b",
+            font=(FONT, 24, "bold"),
+        ).place(relx=0.5, rely=0.08, anchor="center")
+
+    def close(self) -> None:
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Security Question Setup & Reset Dialogs
+# ---------------------------------------------------------------------------
+
+class SecurityQuestionDialog:
+    """Configure or update the Security Reset Question & Answer."""
+
+    def __init__(self, parent: tk.Misc, store: ConfigStore):
+        self.store = store
+        self.saved = False
+        self.win = tk.Toplevel(parent)
+        self.win.title("Security Reset Question")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        # Bottom button bar packed FIRST so it is NEVER clipped!
+        brow = tk.Frame(card, bg=SURFACE)
+        brow.pack(side="bottom", fill="x", padx=24, pady=(8, 16))
+        _btn(brow, "Cancel", self.win.destroy, bg=SURFACE_ALT, hover="#283548").pack(side="left", expand=True, fill="x", padx=(0, 6))
+        _btn(brow, "Save Security Question", self._save, bg=SUCCESS, hover="#059669", bold=True).pack(side="right", expand=True, fill="x", padx=(6, 0))
+
+        tk.Label(card, text="Security Reset Question", bg=SURFACE, fg=TEXT, font=(FONT, 13, "bold")).pack(pady=(16, 4))
+        tk.Label(
+            card,
+            text="Used to reset forgotten passwords. Answer is Argon2id-hashed & encrypted (case-insensitive).",
+            bg=SURFACE,
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+            wraplength=390,
+            justify="center",
+        ).pack(pady=(0, 12), padx=20)
+
+        tk.Label(card, text="Question (pick or type your own):", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        cur_q = store.get_security_question() or DEFAULT_SECURITY_QUESTIONS[0]
+        self._q_var = tk.StringVar(value=cur_q)
+        self._q_box = ttk.Combobox(card, textvariable=self._q_var, values=DEFAULT_SECURITY_QUESTIONS, width=42)
+        self._q_box.pack(fill="x", padx=24, pady=(4, 10))
+
+        tk.Label(card, text="Answer:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        self._a1 = _entry(card, show="•", width=36)
+        self._a1.pack(fill="x", padx=24, pady=(4, 8), ipady=6)
+
+        tk.Label(card, text="Confirm Answer:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        self._a2 = _entry(card, show="•", width=36)
+        self._a2.pack(fill="x", padx=24, pady=(4, 6), ipady=6)
+
+        self._err = tk.Label(card, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9))
+        self._err.pack(pady=(2, 4))
+
+        _bind_submit(self.win, self._save, (self._a1, self._a2, self._q_box))
+        _autosize_and_center(self.win, 450, 340)
+        self.win.after(40, lambda: _force_foreground_focus(self.win, self._a1))
+        self.win.grab_set()
+        parent.wait_window(self.win)
+
+    def _save(self) -> None:
+        q = self._q_var.get().strip()
+        a1 = self._a1.get()
+        a2 = self._a2.get()
+        if len(q) < 4:
+            self._err.config(text="Enter a clear security question.")
+            return
+        if len(a1.strip()) < 2:
+            self._err.config(text="Answer must be at least 2 characters.")
+            return
+        if a1.strip().lower() != a2.strip().lower():
+            self._err.config(text="Answers do not match.")
+            return
+        self.store.set_security_question(q, a1)
+        self.store.log_event("security_q_updated", "system", "Security reset question updated", "argon2id")
+        self.saved = True
+        self.win.destroy()
+
+
+class ResetPasswordDialog:
+    """Verify Security Question answer and reset Master Password or a specific lock password."""
+
+    def __init__(self, parent: tk.Misc, store: ConfigStore, target_label: str, on_new_password: Callable[[str], None]):
+        self.store = store
+        self.on_new_password = on_new_password
+        self.reset_done = False
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("Reset Password via Security Question")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        brow = tk.Frame(card, bg=SURFACE)
+        brow.pack(side="bottom", fill="x", padx=24, pady=(8, 16))
+        _btn(brow, "Cancel", self.win.destroy, bg=SURFACE_ALT, hover="#283548").pack(side="left", expand=True, fill="x", padx=(0, 6))
+        _btn(brow, "Reset & Unlock", self._submit, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="right", expand=True, fill="x", padx=(6, 0))
+
+        tk.Label(card, text="Reset Password", bg=SURFACE, fg=TEXT, font=(FONT, 13, "bold")).pack(pady=(16, 2))
+        tk.Label(card, text=target_label, bg=SURFACE, fg=ACCENT, font=(FONT, 9, "bold"), wraplength=380).pack(pady=(0, 10))
+
+        tk.Label(card, text="Security Question:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 8)).pack(anchor="w", padx=24)
+        tk.Label(
+            card,
+            text=store.get_security_question(),
+            bg=SURFACE_ALT,
+            fg=TEXT,
+            font=(FONT, 9, "bold"),
+            wraplength=360,
+            justify="left",
+            padx=10,
+            pady=8,
+        ).pack(fill="x", padx=24, pady=(4, 10))
+
+        tk.Label(card, text="Your Answer (case-insensitive):", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        self._ans = _entry(card, show="•")
+        self._ans.pack(fill="x", padx=24, pady=(4, 10), ipady=6)
+
+        tk.Label(card, text="New Password:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        self._p1 = _entry(card, show="•")
+        self._p1.pack(fill="x", padx=24, pady=(4, 8), ipady=6)
+
+        tk.Label(card, text="Confirm New Password:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        self._p2 = _entry(card, show="•")
+        self._p2.pack(fill="x", padx=24, pady=(4, 6), ipady=6)
+
+        self._err = tk.Label(card, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9))
+        self._err.pack(pady=(2, 4))
+
+        _bind_submit(self.win, self._submit, (self._ans, self._p1, self._p2))
+        _autosize_and_center(self.win, 440, 380)
+        self.win.after(40, lambda: _force_foreground_focus(self.win, self._ans))
+        self.win.grab_set()
+        parent.wait_window(self.win)
+
+    def _submit(self) -> None:
+        rem = self.store.check_cooldown("security_reset")
+        if rem > 0.1:
+            self._err.config(text=f"Too many wrong answers. Wait {int(rem) + 1}s.")
+            return
+        ans = self._ans.get()
+        if not self.store.verify_security_answer(ans):
+            cd = self.store.record_auth_result("security_reset", False)
+            self._ans.delete(0, "end")
+            self._err.config(text=f"Wrong answer. Wait {int(cd)}s." if cd > 0 else "Incorrect security answer.")
+            return
+        self.store.record_auth_result("security_reset", True)
+
+        p1 = self._p1.get()
+        p2 = self._p2.get()
+        if len(p1) < 4:
+            self._err.config(text="New password must be at least 4 characters.")
+            return
+        if p1 != p2:
+            self._err.config(text="New passwords do not match.")
+            return
+
+        self.on_new_password(p1)
+        self.reset_done = True
+        self.win.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Lock Prompt Dialog (Password OR Strict Camera Face ID ONLY — no Hello PIN!)
+# ---------------------------------------------------------------------------
+
+class LockPromptDialog:
+    """Topmost unlock prompt with full-screen ShieldOverlay & Win32 OS focus locking."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        store: ConfigStore,
+        title_label: str,
+        subtitle: str,
+        rate_key: str,
+        verify_password_fn: Callable[[str], bool],
+        allow_face_id: bool = True,
+        auto_start_camera: bool = False,
+        on_reset_password: Optional[Callable[[str], None]] = None,
+        on_done: Optional[Callable[[Optional[str]], None]] = None,
+        use_shield: bool = True,
+    ):
+        self.parent = parent
+        self.store = store
+        self.title_label = title_label
+        self.rate_key = rate_key
+        self.verify_password_fn = verify_password_fn
+        self.on_reset_password = on_reset_password
+        self.on_done = on_done
+        self.result: Optional[str] = None
+        self._closed = False
+        self._show_pw = False
+
+        ok_models, _ = models_available()
+        self.face_available = allow_face_id and store.has_face_enrolled and ok_models
+
+        self._cam_stop = threading.Event()
+        self._cam_thread: Optional[threading.Thread] = None
+        self._cam_queue: queue.Queue = queue.Queue(maxsize=4)
+        self._photo_ref = None
+
+        self._shield = ShieldOverlay(parent) if use_shield else None
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("AppLock Guard")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+        self.win.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.win.bind("<Escape>", lambda _e: self._cancel())
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        # Bottom button bar packed FIRST so Unlock/Cancel NEVER disappear!
+        btn_row = tk.Frame(card, bg=SURFACE)
+        btn_row.pack(side="bottom", fill="x", padx=28, pady=(6, 16))
+        _btn(btn_row, "Cancel", self._cancel, bg=SURFACE_ALT, hover="#283548").pack(side="left", expand=True, fill="x", padx=(0, 6))
+        _btn(btn_row, "Unlock", self._try_password, bg=SUCCESS, hover="#059669", bold=True).pack(side="right", expand=True, fill="x", padx=(6, 0))
+
+        # Header
+        tk.Label(card, text="LOCKED", bg=SURFACE, fg=ACCENT, font=(FONT, 9, "bold")).pack(pady=(16, 2))
+        tk.Label(card, text=title_label, bg=SURFACE, fg=TEXT, font=(FONT, 15, "bold"), wraplength=380).pack(padx=16)
+        tk.Label(card, text=subtitle, bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9), wraplength=370).pack(pady=(4, 10), padx=16)
+
+        # Strict Camera Face ID area
+        if self.face_available:
+            self._cam_frame = tk.Frame(card, bg="#0a0e17", width=320, height=190, highlightthickness=1, highlightbackground=BORDER)
+            self._cam_frame.pack(pady=(0, 6))
+            self._cam_frame.pack_propagate(False)
+            self._cam_label = tk.Label(
+                self._cam_frame,
+                text="Camera Face ID Ready\n(No Windows Hello PIN)",
+                bg="#0a0e17",
+                fg=TEXT_MUTED,
+                font=(FONT, 9),
+                justify="center",
+            )
+            self._cam_label.pack(fill="both", expand=True)
+
+            self._cam_status = tk.Label(card, text="Use Camera Face ID or type password below", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9))
+            self._cam_status.pack(pady=(0, 6))
+
+            self._face_btn = _btn(
+                card,
+                "Unlock with Camera Face ID",
+                self._toggle_camera,
+                bg=ACCENT,
+                hover=ACCENT_HOVER,
+                bold=True,
+                pady=7,
+            )
+            self._face_btn.pack(fill="x", padx=28, pady=(0, 10))
+        else:
+            self._cam_label = None
+            self._cam_status = None
+            self._face_btn = None
+
+        # Password field
+        pw_hdr = tk.Frame(card, bg=SURFACE)
+        pw_hdr.pack(fill="x", padx=28)
+        tk.Label(pw_hdr, text="Password", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
+        self._eye_btn = tk.Label(pw_hdr, text="Show", bg=SURFACE, fg=ACCENT, font=(FONT, 8, "bold"), cursor="hand2")
+        self._eye_btn.pack(side="right")
+        self._eye_btn.bind("<Button-1>", lambda _e: self._toggle_pw_visibility())
+
+        self._pw_entry = _entry(card, show="•", width=32)
+        self._pw_entry.pack(fill="x", padx=28, pady=(4, 6), ipady=7)
+
+        if self.on_reset_password is not None and self.store.has_security_question:
+            forgot = tk.Label(
+                card,
+                text="Forgot password? Reset via Security Question",
+                bg=SURFACE,
+                fg=ACCENT,
+                font=(FONT, 8, "underline"),
+                cursor="hand2",
+            )
+            forgot.pack(anchor="e", padx=28, pady=(0, 4))
+            forgot.bind("<Button-1>", lambda _e: self._open_reset())
+
+        self._err_label = tk.Label(card, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9), wraplength=360)
+        self._err_label.pack(pady=(0, 4))
+
+        _bind_submit(self.win, self._try_password, (self._pw_entry,))
+        _autosize_and_center(self.win, 450, 320)
+
+        # Repeatedly ensure OS foreground focus stays on our prompt so zero keystrokes leak behind!
+        for delay in (30, 120, 260):
+            self.win.after(delay, self._focus_prompt)
+        if self.face_available and auto_start_camera:
+            self.win.after(180, self._start_camera)
+        self.win.after(40, self._poll_camera_queue)
+        self.win.after(250, self._refresh_cooldown)
+
+    def _focus_prompt(self) -> None:
+        if self._closed:
+            return
+        if self._shield is not None:
+            try:
+                self._shield.win.lift()
+                self.win.lift(self._shield.win)
+            except Exception:
+                pass
+        _force_foreground_focus(self.win, self._pw_entry)
+
+    def _open_reset(self) -> None:
+        if self._closed or self.on_reset_password is None:
+            return
+        self._stop_camera()
+        dlg = ResetPasswordDialog(self.win, self.store, self.title_label, self.on_reset_password)
+        if dlg.reset_done:
+            self.store.log_event("password_reset", "security", self.title_label, "security_question")
+            self._finish("security_reset")
+        else:
+            self._focus_prompt()
+
+    def _toggle_pw_visibility(self) -> None:
+        self._show_pw = not self._show_pw
+        self._pw_entry.config(show="" if self._show_pw else "•")
+        self._eye_btn.config(text="Hide" if self._show_pw else "Show")
+
+    def _refresh_cooldown(self) -> None:
+        if self._closed:
+            return
+        rem = self.store.check_cooldown(self.rate_key)
+        if rem > 0.1:
+            self._err_label.config(text=f"Too many failed attempts. Wait {int(rem) + 1}s...")
+        self.win.after(300, self._refresh_cooldown)
+
+    def _try_password(self) -> None:
+        if self._closed:
+            return
+        rem = self.store.check_cooldown(self.rate_key)
+        if rem > 0.1:
+            self._err_label.config(text=f"Locked out briefly. Wait {int(rem) + 1}s.")
+            return
+        pw = self._pw_entry.get()
+        if not pw:
+            self._err_label.config(text="Enter password or use Camera Face ID.")
+            return
+        if self.verify_password_fn(pw):
+            self.store.record_auth_result(self.rate_key, True)
+            self._finish("password")
+        else:
+            cooldown = self.store.record_auth_result(self.rate_key, False)
+            self._pw_entry.delete(0, "end")
+            if cooldown > 0:
+                self._err_label.config(text=f"Incorrect password. Wait {int(cooldown)}s before retrying.")
+            else:
+                self._err_label.config(text="Incorrect password. Try again.")
+
+    def _toggle_camera(self) -> None:
+        if self._cam_thread and self._cam_thread.is_alive():
+            self._stop_camera()
+            if self._face_btn:
+                self._face_btn.config(text="Unlock with Camera Face ID", bg=ACCENT)
+            if self._cam_status:
+                self._cam_status.config(text="Camera stopped", fg=TEXT_MUTED)
+        else:
+            self._start_camera()
+
+    def _start_camera(self) -> None:
+        if not self.face_available or self._closed:
+            return
+        if self._cam_thread and self._cam_thread.is_alive():
+            return
+        self._cam_stop.clear()
+        if self._face_btn:
+            self._face_btn.config(text="Stop Camera", bg=SURFACE_ALT)
+        if self._cam_status:
+            self._cam_status.config(text="Opening camera...", fg=WARNING)
+        self._cam_thread = threading.Thread(target=self._camera_worker, daemon=True)
+        self._cam_thread.start()
+
+    def _stop_camera(self) -> None:
+        self._cam_stop.set()
+
+    def _camera_worker(self) -> None:
+        cam_idx = int(self.store.get_setting("camera_index", 0))
+        threshold = float(self.store.get_setting("face_threshold", 0.42))
+        require_live = bool(self.store.get_setting("require_liveness", True))
+        live_mode = str(self.store.get_setting("liveness_mode", "blink_or_turn")) if require_live else "off"
+        gallery = self.store.get_face_embeddings()
+
+        try:
+            engine = FaceEngine()
+        except Exception as exc:
+            self._push_cam(("error", str(exc)))
+            return
+
+        cap = open_camera(cam_idx)
+        if cap is None:
+            for alt in range(4):
+                if alt == cam_idx:
+                    continue
+                cap = open_camera(alt)
+                if cap is not None:
+                    break
+        if cap is None:
+            self._push_cam(("error", "Could not access camera. Check permissions or use password."))
+            return
+
+        tracker = LivenessTracker(mode=live_mode)
+        start = time.monotonic()
+        try:
+            while not self._cam_stop.is_set() and (time.monotonic() - start) < 35.0:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.03)
+                    continue
+                obs = engine.observe(frame, compute_embedding=True)
+                is_match, sim = (False, 0.0)
+                if obs.detected and obs.embedding is not None:
+                    is_match, sim = engine.match_embeddings(obs.embedding, gallery, threshold=threshold)
+                verified, msg = tracker.update(frame, obs, is_match)
+                self._push_cam(("frame", frame, obs, msg, sim, is_match))
+                if verified:
+                    self._push_cam(("verified",))
+                    return
+                time.sleep(0.035)
+            if not self._cam_stop.is_set():
+                self._push_cam(("timeout", "Camera scan timed out. Try again or enter password."))
+        finally:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    def _push_cam(self, item: tuple) -> None:
+        try:
+            while self._cam_queue.full():
+                self._cam_queue.get_nowait()
+            self._cam_queue.put_nowait(item)
+        except Exception:
+            pass
+
+    def _poll_camera_queue(self) -> None:
+        if self._closed:
+            return
+        try:
+            while True:
+                item = self._cam_queue.get_nowait()
+                kind = item[0]
+                if kind == "frame" and self._cam_label is not None:
+                    _, frame, obs, msg, sim, is_match = item
+                    photo = _draw_frame_to_photo(frame, obs, 320, 190)
+                    self._photo_ref = photo
+                    self._cam_label.config(image=photo, text="")
+                    color = SUCCESS if is_match else TEXT_MUTED
+                    if self._cam_status:
+                        self._cam_status.config(text=msg, fg=color)
+                elif kind == "verified":
+                    self.store.record_auth_result(self.rate_key, True)
+                    self._finish("face_id")
+                    return
+                elif kind == "error":
+                    if self._cam_status:
+                        self._cam_status.config(text=item[1], fg=DANGER)
+                    if self._face_btn:
+                        self._face_btn.config(text="Retry Camera Face ID", bg=ACCENT)
+                elif kind == "timeout":
+                    if self._cam_status:
+                        self._cam_status.config(text=item[1], fg=WARNING)
+                    if self._face_btn:
+                        self._face_btn.config(text="Retry Camera Face ID", bg=ACCENT)
+        except queue.Empty:
+            pass
+        self.win.after(35, self._poll_camera_queue)
+
+    def _cancel(self) -> None:
+        self._finish(None)
+
+    def _finish(self, method: Optional[str]) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.result = method
+        self._stop_camera()
+        if self._shield is not None:
+            self._shield.close()
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        if self.on_done:
+            self.on_done(method)
+
+    def wait_modal(self) -> Optional[str]:
+        self.win.grab_set()
+        self.parent.wait_window(self.win)
+        return self.result
+
+
+# ---------------------------------------------------------------------------
+# Face ID Enrollment Dialog (with ALWAYS-VISIBLE Capture Button + Enter/Space)
+# ---------------------------------------------------------------------------
+
+_ENROLL_PROMPTS = [
+    "Look straight at the camera",
+    "Turn your head slightly LEFT",
+    "Turn your head slightly RIGHT",
+    "Tilt your head slightly UP",
+    "Tilt your head slightly DOWN",
+    "Natural straight look (final)",
+]
+
+
+class FaceEnrollDialog:
+    """Captures 6 live face embeddings and stores them encrypted (NO photos saved)."""
+
+    def __init__(self, parent: tk.Misc, store: ConfigStore):
+        self.parent = parent
+        self.store = store
+        self.saved = False
+        self._stop = threading.Event()
+        self._q: queue.Queue = queue.Queue(maxsize=4)
+        self._embeddings: list[list[float]] = []
+        self._capture_requested = False
+        self._photo_ref = None
+        self._closed = False
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("Enroll Camera Face ID")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+        self.win.protocol("WM_DELETE_WINDOW", self._close)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        # Bottom action bar packed FIRST so Capture button is ALWAYS visible!
+        row = tk.Frame(card, bg=SURFACE)
+        row.pack(side="bottom", fill="x", padx=24, pady=(8, 16))
+        _btn(row, "Cancel", self._close, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 8))
+        self._cap_btn = _btn(
+            row,
+            f"Capture Sample (1/{len(_ENROLL_PROMPTS)})  [Enter / Space]",
+            self._request_capture,
+            bg=ACCENT,
+            hover=ACCENT_HOVER,
+            bold=True,
+            pady=9,
+        )
+        self._cap_btn.pack(side="right", expand=True, fill="x")
+
+        tk.Label(card, text="Enroll Local Camera Face ID", bg=SURFACE, fg=TEXT, font=(FONT, 14, "bold")).pack(pady=(14, 2))
+        tk.Label(
+            card,
+            text="Only encrypted math vectors are stored — zero photos are saved.\nStrictly camera Face ID (never Windows Hello PIN).",
+            bg=SURFACE,
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+            justify="center",
+        ).pack(pady=(0, 8))
+
+        cam_row = tk.Frame(card, bg=SURFACE)
+        cam_row.pack(pady=(0, 6))
+        tk.Label(cam_row, text="Camera:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left", padx=(0, 6))
+        self._cam_var = tk.StringVar(value=str(store.get_setting("camera_index", 0)))
+        cams = [str(i) for i in list_cameras(4)] or ["0"]
+        if self._cam_var.get() not in cams:
+            self._cam_var.set(cams[0])
+        cam_menu = ttk.Combobox(cam_row, textvariable=self._cam_var, values=cams, width=6, state="readonly")
+        cam_menu.pack(side="left")
+        cam_menu.bind("<<ComboboxSelected>>", lambda _e: self._restart_camera())
+
+        self._preview_box = tk.Frame(card, bg="#0a0e17", width=360, height=220, highlightthickness=1, highlightbackground=BORDER)
+        self._preview_box.pack(pady=(4, 8))
+        self._preview_box.pack_propagate(False)
+        self._preview = tk.Label(self._preview_box, text="Starting camera...", bg="#0a0e17", fg=TEXT_MUTED, font=(FONT, 9))
+        self._preview.pack(fill="both", expand=True)
+
+        self._step_lbl = tk.Label(card, text=f"Step 1/{len(_ENROLL_PROMPTS)}: {_ENROLL_PROMPTS[0]}", bg=SURFACE, fg=ACCENT, font=(FONT, 10, "bold"))
+        self._step_lbl.pack(pady=(2, 2))
+        self._status_lbl = tk.Label(card, text="Center your face, then click Capture (or press Enter / Space).", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9))
+        self._status_lbl.pack(pady=(0, 4))
+
+        self.win.bind("<Return>", lambda _e: self._request_capture())
+        self.win.bind("<KP_Enter>", lambda _e: self._request_capture())
+        self.win.bind("<space>", lambda _e: self._request_capture())
+        self.win.bind("<Escape>", lambda _e: self._close())
+
+        _autosize_and_center(self.win, 480, 460)
+        self.win.after(40, lambda: _force_foreground_focus(self.win))
+
+        self._thread: Optional[threading.Thread] = None
+        self._start_camera()
+        self.win.after(40, self._poll)
+
+    def _request_capture(self) -> None:
+        self._capture_requested = True
+
+    def _restart_camera(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self.win.after(200, self._start_camera)
+        else:
+            self._start_camera()
+
+    def _start_camera(self) -> None:
+        self._stop.clear()
+        cam_idx = int(self._cam_var.get())
+        self.store.update_settings({"camera_index": cam_idx})
+        self._thread = threading.Thread(target=self._worker, args=(cam_idx,), daemon=True)
+        self._thread.start()
+
+    def _worker(self, cam_idx: int) -> None:
+        try:
+            engine = FaceEngine()
+        except Exception as exc:
+            self._q.put(("error", str(exc)))
+            return
+        cap = open_camera(cam_idx)
+        if cap is None:
+            self._q.put(("error", f"Could not open Camera {cam_idx}."))
+            return
+        try:
+            while not self._stop.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.03)
+                    continue
+                obs = engine.observe(frame, compute_embedding=self._capture_requested)
+                captured = False
+                if self._capture_requested:
+                    self._capture_requested = False
+                    if obs.detected and obs.face_count == 1 and obs.embedding is not None:
+                        self._q.put(("sample", obs.embedding.tolist()))
+                        captured = True
+                    else:
+                        msg = "Only 1 clear face should be visible — try again." if obs.face_count > 1 else "No clear face detected — move closer/brighter."
+                        self._q.put(("warn", msg))
+                if not captured:
+                    try:
+                        while self._q.full():
+                            self._q.get_nowait()
+                        self._q.put_nowait(("frame", frame, obs))
+                    except Exception:
+                        pass
+                time.sleep(0.035)
+        finally:
+            cap.release()
+
+    def _poll(self) -> None:
+        if self._closed:
+            return
+        try:
+            while True:
+                item = self._q.get_nowait()
+                kind = item[0]
+                if kind == "frame":
+                    _, frame, obs = item
+                    photo = _draw_frame_to_photo(frame, obs, 360, 220)
+                    self._photo_ref = photo
+                    self._preview.config(image=photo, text="")
+                elif kind == "sample":
+                    self._embeddings.append(item[1])
+                    idx = len(self._embeddings)
+                    if idx >= len(_ENROLL_PROMPTS):
+                        self.store.set_face_embeddings(self._embeddings)
+                        self.store.log_event("face_enrolled", "system", f"{idx} samples", "camera")
+                        self.saved = True
+                        messagebox.showinfo("Face ID Enrolled", "Your camera Face ID is ready!\nNo photos were saved — only encrypted embeddings.", parent=self.win)
+                        self._close()
+                        return
+                    self._step_lbl.config(text=f"Step {idx + 1}/{len(_ENROLL_PROMPTS)}: {_ENROLL_PROMPTS[idx]}")
+                    self._status_lbl.config(text=f"Sample {idx} captured!", fg=SUCCESS)
+                    self._cap_btn.config(text=f"Capture Sample ({idx + 1}/{len(_ENROLL_PROMPTS)})  [Enter / Space]")
+                elif kind == "warn":
+                    self._status_lbl.config(text=item[1], fg=WARNING)
+                elif kind == "error":
+                    self._status_lbl.config(text=item[1], fg=DANGER)
+        except queue.Empty:
+            pass
+        self.win.after(35, self._poll)
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stop.set()
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Rule Edit Dialog (Dedicated Password per Profile/App)
+# ---------------------------------------------------------------------------
+
+class RuleEditDialog:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        title: str,
+        display_name: str,
+        is_existing: bool = False,
+        allow_face_id: bool = True,
+        allow_master_fallback: bool = False,
+        enabled: bool = True,
+    ):
+        self.result: Optional[dict] = None
+        self.win = tk.Toplevel(parent)
+        self.win.title(title)
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        row = tk.Frame(card, bg=SURFACE)
+        row.pack(side="bottom", fill="x", padx=24, pady=(8, 16))
+        _btn(row, "Cancel", self.win.destroy, bg=SURFACE_ALT, hover="#283548").pack(side="left", expand=True, fill="x", padx=(0, 6))
+        _btn(row, "Save Lock", lambda: self._save(is_existing), bg=SUCCESS, hover="#059669", bold=True).pack(side="right", expand=True, fill="x", padx=(6, 0))
+
+        tk.Label(card, text=title, bg=SURFACE, fg=TEXT, font=(FONT, 13, "bold")).pack(pady=(14, 2))
+        tk.Label(card, text=display_name, bg=SURFACE, fg=ACCENT, font=(FONT, 10, "bold"), wraplength=360).pack(pady=(0, 12))
+
+        lbl = "New Password (leave blank to keep current):" if is_existing else "Dedicated Password:"
+        tk.Label(card, text=lbl, bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        self._pw1 = _entry(card, show="•")
+        self._pw1.pack(fill="x", padx=24, pady=(4, 10), ipady=6)
+
+        tk.Label(card, text="Confirm Password:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=24)
+        self._pw2 = _entry(card, show="•")
+        self._pw2.pack(fill="x", padx=24, pady=(4, 10), ipady=6)
+
+        self._face_var = tk.BooleanVar(value=allow_face_id)
+        self._master_var = tk.BooleanVar(value=allow_master_fallback)
+        self._enabled_var = tk.BooleanVar(value=enabled)
+
+        for var, text in (
+            (self._face_var, "Allow strict Camera Face ID unlock (no Hello PIN)"),
+            (self._master_var, "Also allow Master Password as backup"),
+            (self._enabled_var, "Lock enabled"),
+        ):
+            tk.Checkbutton(
+                card,
+                text=text,
+                variable=var,
+                bg=SURFACE,
+                fg=TEXT,
+                selectcolor=SURFACE_ALT,
+                activebackground=SURFACE,
+                activeforeground=TEXT,
+                font=(FONT, 9),
+            ).pack(anchor="w", padx=22, pady=1)
+
+        self._err = tk.Label(card, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9))
+        self._err.pack(pady=(6, 4))
+
+        _bind_submit(self.win, lambda: self._save(is_existing), (self._pw1, self._pw2))
+        _autosize_and_center(self.win, 430, 340)
+        self.win.after(40, lambda: _force_foreground_focus(self.win, self._pw1))
+        self.win.grab_set()
+        parent.wait_window(self.win)
+
+    def _save(self, is_existing: bool) -> None:
+        p1 = self._pw1.get()
+        p2 = self._pw2.get()
+        if not is_existing and not p1:
+            self._err.config(text="Please enter a password for this lock.")
+            return
+        if p1 and len(p1) < 4:
+            self._err.config(text="Password must be at least 4 characters.")
+            return
+        if p1 != p2:
+            self._err.config(text="Passwords do not match.")
+            return
+        self.result = {
+            "password": p1 or None,
+            "allow_face_id": bool(self._face_var.get()),
+            "allow_master_fallback": bool(self._master_var.get()),
+            "enabled": bool(self._enabled_var.get()),
+        }
+        self.win.destroy()
+
+
+# ---------------------------------------------------------------------------
+# First-Run Setup Wizard (Master Password + Security Question + Face ID)
+# ---------------------------------------------------------------------------
+
+class FirstRunWizard:
+    def __init__(self, parent: tk.Misc, store: ConfigStore):
+        self.store = store
+        self.completed = False
+        self.win = tk.Toplevel(parent)
+        self.win.title("AppLock Guard — Initial Setup")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        # Bottom submit button packed FIRST so it is ALWAYS visible!
+        brow = tk.Frame(card, bg=SURFACE)
+        brow.pack(side="bottom", fill="x", padx=28, pady=(8, 16))
+        _btn(brow, "Complete Setup", self._submit, bg=ACCENT, hover=ACCENT_HOVER, bold=True, pady=10).pack(fill="x")
+
+        tk.Label(card, text="Welcome to AppLock Guard", bg=SURFACE, fg=TEXT, font=(FONT, 15, "bold")).pack(pady=(16, 4))
+        tk.Label(
+            card,
+            text="Lock Windows apps & individual Chrome profiles with separate passwords\nor strict local Camera Face ID (never Windows Hello PIN).",
+            bg=SURFACE,
+            fg=TEXT_MUTED,
+            font=(FONT, 9),
+            justify="center",
+        ).pack(pady=(0, 12), padx=16)
+
+        tk.Label(card, text="1. Master Password (protects AppLock & Exit):", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=28)
+        self._pw1 = _entry(card, show="•")
+        self._pw1.pack(fill="x", padx=28, pady=(3, 8), ipady=6)
+
+        tk.Label(card, text="Confirm Master Password:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=28)
+        self._pw2 = _entry(card, show="•")
+        self._pw2.pack(fill="x", padx=28, pady=(3, 10), ipady=6)
+
+        tk.Label(card, text="2. Security Reset Question (for password recovery):", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=28)
+        self._q_var = tk.StringVar(value=DEFAULT_SECURITY_QUESTIONS[0])
+        self._q_box = ttk.Combobox(card, textvariable=self._q_var, values=DEFAULT_SECURITY_QUESTIONS, width=40)
+        self._q_box.pack(fill="x", padx=28, pady=(3, 8))
+
+        tk.Label(card, text="Security Answer (case-insensitive, encrypted):", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(anchor="w", padx=28)
+        self._ans = _entry(card, show="•")
+        self._ans.pack(fill="x", padx=28, pady=(3, 8), ipady=6)
+
+        self._enroll_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            card,
+            text="Enroll Camera Face ID right after setup",
+            variable=self._enroll_var,
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=26, pady=(2, 4))
+
+        self._err = tk.Label(card, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9))
+        self._err.pack(pady=(2, 2))
+
+        _bind_submit(self.win, self._submit, (self._pw1, self._pw2, self._q_box, self._ans))
+        _autosize_and_center(self.win, 480, 460)
+        self.win.after(40, lambda: _force_foreground_focus(self.win, self._pw1))
+        self.win.grab_set()
+        parent.wait_window(self.win)
+
+    def _submit(self) -> None:
+        p1 = self._pw1.get()
+        p2 = self._pw2.get()
+        q = self._q_var.get().strip()
+        ans = self._ans.get()
+        if len(p1) < 4:
+            self._err.config(text="Master password must be at least 4 characters.")
+            return
+        if p1 != p2:
+            self._err.config(text="Passwords do not match.")
+            return
+        if len(q) < 4:
+            self._err.config(text="Enter a security reset question.")
+            return
+        if len(ans.strip()) < 2:
+            self._err.config(text="Enter a security answer (at least 2 characters).")
+            return
+
+        self.store.set_master_password(p1)
+        self.store.set_security_question(q, ans)
+        self.store.log_event("initialized", "system", "Master password & security question set", "argon2id")
+        self.completed = True
+        want_enroll = bool(self._enroll_var.get())
+        parent_win = self.win.master
+        self.win.destroy()
+        if want_enroll:
+            ok, _ = models_available()
+            if ok:
+                dlg = FaceEnrollDialog(parent_win, self.store)
+                parent_win.wait_window(dlg.win)
+
+
+# ---------------------------------------------------------------------------
+# Running App Picker Dialog
+# ---------------------------------------------------------------------------
+
+class RunningAppPicker:
+    def __init__(self, parent: tk.Misc):
+        self.selected: Optional[tuple[str, str]] = None
+        self.win = tk.Toplevel(parent)
+        self.win.title("Pick a Running App to Lock")
+        self.win.configure(bg=BG)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+
+        row = tk.Frame(card, bg=SURFACE)
+        row.pack(side="bottom", fill="x", padx=14, pady=(8, 12))
+        _btn(row, "Cancel", self.win.destroy, bg=SURFACE_ALT).pack(side="left")
+        _btn(row, "Lock Selected App", self._choose, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="right")
+
+        tk.Label(card, text="Select an app currently running:", bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w", padx=14, pady=(12, 8))
+
+        cols = ("name", "path")
+        self._tree = ttk.Treeview(card, columns=cols, show="headings", height=12)
+        self._tree.heading("name", text="App")
+        self._tree.heading("path", text="Executable Path")
+        self._tree.column("name", width=150)
+        self._tree.column("path", width=360)
+        self._tree.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        self._tree.bind("<Double-1>", lambda _e: self._choose())
+
+        seen: dict[str, tuple[str, str]] = {}
+        own = os.getpid()
+        for p in psutil.process_iter(["pid", "name", "exe"]):
+            try:
+                if p.info["pid"] == own:
+                    continue
+                exe = p.info.get("exe") or ""
+                name = p.info.get("name") or ""
+                if not exe or name.lower() in PROTECTED_EXE_NAMES:
+                    continue
+                norm = normalize_exe_path(exe)
+                if norm not in seen:
+                    seen[norm] = (Path(exe).stem, exe)
+            except Exception:
+                continue
+
+        for name, exe in sorted(seen.values(), key=lambda x: x[0].lower()):
+            self._tree.insert("", "end", values=(name, exe))
+
+        _bind_submit(self.win, self._choose, (self._tree,))
+        _autosize_and_center(self.win, 560, 420)
+        self.win.grab_set()
+        parent.wait_window(self.win)
+
+    def _choose(self) -> None:
+        sel = self._tree.selection()
+        if not sel:
+            return
+        vals = self._tree.item(sel[0], "values")
+        self.selected = (str(vals[0]), str(vals[1]))
+        self.win.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Main Dashboard Window
+# ---------------------------------------------------------------------------
+
+class DashboardWindow:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        store: ConfigStore,
+        app_entry: Path,
+        guard_is_enabled: Callable[[], bool],
+        is_session_unlocked: Callable[[str, str], bool],
+        on_toggle_guard: Callable[[bool], None],
+        on_lock_all: Callable[[], None],
+        on_exit_app: Callable[[], None],
+    ):
+        self.parent = parent
+        self.store = store
+        self.app_entry = app_entry
+        self.guard_is_enabled = guard_is_enabled
+        self.is_session_unlocked = is_session_unlocked
+        self.on_toggle_guard = on_toggle_guard
+        self.on_lock_all = on_lock_all
+        self.on_exit_app = on_exit_app
+
+        self._profiles: list[ChromeProfileInfo] = []
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("AppLock Guard — Dashboard")
+        self.win.configure(bg=BG)
+        _apply_ttk_theme(self.win)
+        _autosize_and_center(self.win, 920, 650)
+        self.win.minsize(820, 560)
+
+        self._build_header()
+
+        nb = ttk.Notebook(self.win)
+        nb.pack(fill="both", expand=True, padx=16, pady=(6, 14))
+
+        self._tab_chrome = tk.Frame(nb, bg=BG)
+        self._tab_apps = tk.Frame(nb, bg=BG)
+        self._tab_face = tk.Frame(nb, bg=BG)
+        self._tab_log = tk.Frame(nb, bg=BG)
+
+        nb.add(self._tab_chrome, text="  Chrome Profiles  ")
+        nb.add(self._tab_apps, text="  Apps  ")
+        nb.add(self._tab_face, text="  Face ID & Security  ")
+        nb.add(self._tab_log, text="  Activity Log  ")
+
+        self._build_chrome_tab()
+        self._build_apps_tab()
+        self._build_face_tab()
+        self._build_log_tab()
+
+        self.refresh_all()
+
+    def _build_header(self) -> None:
+        hdr = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        hdr.pack(fill="x", padx=16, pady=(14, 6))
+
+        left = tk.Frame(hdr, bg=SURFACE)
+        left.pack(side="left", padx=16, pady=12)
+        tk.Label(left, text="AppLock Guard", bg=SURFACE, fg=TEXT, font=(FONT, 15, "bold")).pack(side="left")
+        self._status_pill = tk.Label(left, text="ACTIVE", bg=SUCCESS, fg=TEXT, font=(FONT, 8, "bold"), padx=9, pady=2)
+        self._status_pill.pack(side="left", padx=(10, 0))
+        self._banner_lbl = tk.Label(left, text="", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9))
+        self._banner_lbl.pack(side="left", padx=(12, 0))
+
+        right = tk.Frame(hdr, bg=SURFACE)
+        right.pack(side="right", padx=16, pady=10)
+        _btn(right, "Lock All Open Now", self._do_lock_all, bg=WARNING, fg="#0b1120", hover="#d97706", bold=True).pack(side="left", padx=4)
+        self._toggle_btn = _btn(right, "Pause", self._do_toggle_guard, bg=SURFACE_ALT, hover="#283548")
+        self._toggle_btn.pack(side="left", padx=4)
+        _btn(right, "Quit Guard", self.on_exit_app, bg=DANGER, hover="#dc2626").pack(side="left", padx=(4, 0))
+
+    # --- Chrome Profiles Tab ---
+    def _build_chrome_tab(self) -> None:
+        top = tk.Frame(self._tab_chrome, bg=BG)
+        top.pack(fill="x", padx=4, pady=(12, 8))
+        tk.Label(
+            top,
+            text="Lock individual Chrome profiles with separate passwords + optional Camera Face ID.",
+            bg=BG,
+            fg=TEXT_MUTED,
+            font=(FONT, 9),
+        ).pack(side="left")
+        _btn(top, "Refresh Profiles", self._refresh_chrome, bg=SURFACE_ALT, hover="#283548").pack(side="right")
+
+        btns = tk.Frame(self._tab_chrome, bg=BG)
+        btns.pack(side="bottom", fill="x", padx=4, pady=(6, 8))
+        _btn(btns, "Lock / Edit Password", self._chrome_lock_edit, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 6))
+        _btn(btns, "Lock ALL Profiles...", self._chrome_lock_all_profiles, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
+        _btn(btns, "Remove Lock", self._chrome_remove, bg=DANGER, hover="#dc2626").pack(side="left", padx=6)
+        _btn(btns, "Desktop Shortcut", self._chrome_create_shortcut, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
+        _btn(btns, "Wrap Chrome Shortcuts", self._chrome_patch_shortcuts, bg=SURFACE_ALT, hover="#283548").pack(side="right")
+
+        cols = ("profile_dir", "name", "status", "face", "master")
+        self._chrome_tree = ttk.Treeview(self._tab_chrome, columns=cols, show="headings", height=13)
+        self._chrome_tree.heading("profile_dir", text="Folder")
+        self._chrome_tree.heading("name", text="Profile Name")
+        self._chrome_tree.heading("status", text="Lock Status")
+        self._chrome_tree.heading("face", text="Camera Face ID")
+        self._chrome_tree.heading("master", text="Master Backup")
+        self._chrome_tree.column("profile_dir", width=105)
+        self._chrome_tree.column("name", width=250)
+        self._chrome_tree.column("status", width=165)
+        self._chrome_tree.column("face", width=115)
+        self._chrome_tree.column("master", width=115)
+        self._chrome_tree.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+        self._chrome_tree.bind("<Double-1>", lambda _e: self._chrome_lock_edit())
+
+    # --- Apps Tab ---
+    def _build_apps_tab(self) -> None:
+        top = tk.Frame(self._tab_apps, bg=BG)
+        top.pack(fill="x", padx=4, pady=(12, 8))
+        tk.Label(
+            top,
+            text="Lock any laptop app (.exe). New spawns are suspended in <20ms before opening!",
+            bg=BG,
+            fg=TEXT_MUTED,
+            font=(FONT, 9),
+        ).pack(side="left")
+
+        btns = tk.Frame(self._tab_apps, bg=BG)
+        btns.pack(side="bottom", fill="x", padx=4, pady=(6, 8))
+        _btn(btns, "+ Lock App (.exe)", self._app_add_browse, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 6))
+        _btn(btns, "Pick Running App...", self._app_add_running, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
+        _btn(btns, "Edit Password", self._app_edit, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
+        _btn(btns, "Desktop Shortcut", self._app_create_shortcut, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
+        _btn(btns, "Wrap App Shortcuts", self._app_patch_shortcuts, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
+        _btn(btns, "Remove Lock", self._app_remove, bg=DANGER, hover="#dc2626").pack(side="right")
+
+        cols = ("name", "status", "face", "path")
+        self._app_tree = ttk.Treeview(self._tab_apps, columns=cols, show="headings", height=13)
+        self._app_tree.heading("name", text="App Name")
+        self._app_tree.heading("status", text="Lock Status")
+        self._app_tree.heading("face", text="Camera Face ID")
+        self._app_tree.heading("path", text="Executable Path")
+        self._app_tree.column("name", width=155)
+        self._app_tree.column("status", width=155)
+        self._app_tree.column("face", width=110)
+        self._app_tree.column("path", width=360)
+        self._app_tree.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+        self._app_tree.bind("<Double-1>", lambda _e: self._app_edit())
+
+    # --- Face ID & Security Tab ---
+    def _build_face_tab(self) -> None:
+        container = tk.Frame(self._tab_face, bg=BG)
+        container.pack(fill="both", expand=True, padx=6, pady=12)
+
+        fcard = tk.Frame(container, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        fcard.pack(fill="x", pady=(0, 10))
+        tk.Label(fcard, text="Strict Camera Face ID (No Windows Hello PIN)", bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w", padx=16, pady=(12, 2))
+        self._face_info = tk.Label(fcard, text="", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9))
+        self._face_info.pack(anchor="w", padx=16, pady=(0, 10))
+
+        frow = tk.Frame(fcard, bg=SURFACE)
+        frow.pack(fill="x", padx=16, pady=(0, 12))
+        _btn(frow, "Enroll / Re-enroll Face ID", self._enroll_face, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 8))
+        _btn(frow, "Clear Face Data", self._clear_face, bg=DANGER, hover="#dc2626").pack(side="left", padx=(0, 16))
+        tk.Label(frow, text="Camera Index:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left", padx=(0, 6))
+        self._cam_idx_var = tk.StringVar(value=str(self.store.get_setting("camera_index", 0)))
+        cam_cb = ttk.Combobox(frow, textvariable=self._cam_idx_var, values=[str(i) for i in range(4)], width=4, state="readonly")
+        cam_cb.pack(side="left")
+        cam_cb.bind("<<ComboboxSelected>>", lambda _e: self.store.update_settings({"camera_index": int(self._cam_idx_var.get())}))
+
+        scard = tk.Frame(container, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        scard.pack(fill="x", pady=(0, 10))
+        tk.Label(scard, text="Security & Protection Settings", bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w", padx=16, pady=(12, 6))
+
+        srow1 = tk.Frame(scard, bg=SURFACE)
+        srow1.pack(fill="x", padx=16, pady=4)
+        tk.Label(srow1, text="Face Match Strictness (SFace):", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
+        self._thresh_var = tk.DoubleVar(value=float(self.store.get_setting("face_threshold", 0.42)))
+        tk.Scale(
+            srow1,
+            from_=0.34,
+            to=0.55,
+            resolution=0.01,
+            orient="horizontal",
+            variable=self._thresh_var,
+            bg=SURFACE,
+            fg=TEXT,
+            troughcolor=SURFACE_ALT,
+            highlightthickness=0,
+            length=190,
+            command=lambda v: self.store.update_settings({"face_threshold": float(v)}),
+        ).pack(side="left", padx=10)
+        tk.Label(srow1, text="Liveness:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left", padx=(14, 6))
+        self._live_var = tk.StringVar(value=str(self.store.get_setting("liveness_mode", "blink_or_turn")))
+        live_cb = ttk.Combobox(srow1, textvariable=self._live_var, values=["blink_or_turn", "motion", "off"], width=14, state="readonly")
+        live_cb.pack(side="left")
+        live_cb.bind("<<ComboboxSelected>>", lambda _e: self.store.update_settings({
+            "liveness_mode": self._live_var.get(),
+            "require_liveness": self._live_var.get() != "off",
+        }))
+
+        self._min_relock_var = tk.BooleanVar(value=bool(self.store.get_setting("relock_on_minimize", False)))
+        tk.Checkbutton(
+            scard,
+            text="Also re-lock open apps/profiles when minimized",
+            variable=self._min_relock_var,
+            command=lambda: self.store.update_settings({"relock_on_minimize": bool(self._min_relock_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
+        self._autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        tk.Checkbutton(
+            scard,
+            text="Start AppLock Guard automatically when Windows starts",
+            variable=self._autostart_var,
+            command=self._toggle_autostart,
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=(2, 8))
+
+        self._sec_q_lbl = tk.Label(scard, text="", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9))
+        self._sec_q_lbl.pack(anchor="w", padx=16, pady=(0, 8))
+
+        brow = tk.Frame(scard, bg=SURFACE)
+        brow.pack(fill="x", padx=16, pady=(0, 12))
+        _btn(brow, "Change Master Password", self._change_master_password, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 8))
+        _btn(brow, "Set / Edit Security Question", self._edit_security_question, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 8))
+        _btn(brow, "Restore Wrapped Shortcuts", self._restore_shortcuts, bg=SURFACE_ALT, hover="#283548").pack(side="left")
+
+        ncard = tk.Frame(container, bg="#172033", highlightthickness=1, highlightbackground=BORDER)
+        ncard.pack(fill="x")
+        tk.Label(
+            ncard,
+            text=(
+                "Encryption: Passwords & security answers are hashed with Argon2id. Config, face vectors, and activity logs "
+                "are encrypted with AES-256-GCM using a DPAPI-protected 256-bit key bound to your Windows account."
+            ),
+            bg="#172033",
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+            wraplength=820,
+            justify="left",
+        ).pack(padx=14, pady=10, anchor="w")
+
+    # --- Activity Log Tab ---
+    def _build_log_tab(self) -> None:
+        top = tk.Frame(self._tab_log, bg=BG)
+        top.pack(fill="x", padx=4, pady=(12, 8))
+        tk.Label(top, text="Encrypted activity log (recent lock, unlock, reset, and blocked attempts)", bg=BG, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
+        _btn(top, "Clear Log", self._clear_log, bg=SURFACE_ALT, hover="#283548").pack(side="right", padx=(6, 0))
+        _btn(top, "Refresh", self._refresh_log, bg=SURFACE_ALT, hover="#283548").pack(side="right")
+
+        cols = ("ts", "event", "kind", "target", "method")
+        self._log_tree = ttk.Treeview(self._tab_log, columns=cols, show="headings", height=16)
+        self._log_tree.heading("ts", text="Time")
+        self._log_tree.heading("event", text="Event")
+        self._log_tree.heading("kind", text="Type")
+        self._log_tree.heading("target", text="Target")
+        self._log_tree.heading("method", text="Method")
+        self._log_tree.column("ts", width=155)
+        self._log_tree.column("event", width=130)
+        self._log_tree.column("kind", width=85)
+        self._log_tree.column("target", width=290)
+        self._log_tree.column("method", width=130)
+        self._log_tree.pack(fill="both", expand=True, padx=4, pady=(0, 8))
+
+    # --- Refresh & Actions ---
+    def refresh_all(self) -> None:
+        enabled = self.guard_is_enabled()
+        self._status_pill.config(text="ACTIVE" if enabled else "PAUSED", bg=SUCCESS if enabled else WARNING, fg=TEXT if enabled else "#0b1120")
+        self._toggle_btn.config(text="Pause" if enabled else "Resume")
+        self._refresh_chrome()
+        self._refresh_apps()
+        self._refresh_face_info()
+        self._refresh_log()
+
+    def _refresh_chrome(self) -> None:
+        for i in self._chrome_tree.get_children():
+            self._chrome_tree.delete(i)
+        self._profiles = discover_chrome_profiles()
+        rules = {r.key: r for r in self.store.list_chrome_rules()}
+        seen = set()
+        for p in self._profiles:
+            seen.add(p.profile_dir)
+            r = rules.get(p.profile_dir)
+            if r and r.enabled:
+                status = "LOCKED (Session Open)" if self.is_session_unlocked("chrome", p.profile_dir) else "LOCKED"
+            elif r:
+                status = "Disabled"
+            else:
+                status = "Not Locked"
+            face = "Yes" if (r and r.allow_face_id) else ("No" if r else "-")
+            master = "Yes" if (r and r.allow_master_fallback) else ("No" if r else "-")
+            self._chrome_tree.insert("", "end", iid=p.profile_dir, values=(p.profile_dir, p.label, status, face, master))
+        for pdir, r in rules.items():
+            if pdir not in seen:
+                status = "LOCKED (Session Open)" if (r.enabled and self.is_session_unlocked("chrome", pdir)) else ("LOCKED" if r.enabled else "Disabled")
+                self._chrome_tree.insert("", "end", iid=pdir, values=(pdir, r.display_name, status, "Yes" if r.allow_face_id else "No", "Yes" if r.allow_master_fallback else "No"))
+
+    def _refresh_apps(self) -> None:
+        for i in self._app_tree.get_children():
+            self._app_tree.delete(i)
+        for r in self.store.list_app_rules():
+            if r.enabled:
+                status = "LOCKED (Session Open)" if self.is_session_unlocked("app", r.key) else "LOCKED"
+            else:
+                status = "Disabled"
+            self._app_tree.insert("", "end", iid=r.key, values=(r.display_name, status, "Yes" if r.allow_face_id else "No", r.exe_path))
+
+    def _refresh_face_info(self) -> None:
+        count = len(self.store.get_face_embeddings())
+        ok_m, msg_m = models_available()
+        if not ok_m:
+            self._face_info.config(text=f"Models missing: {msg_m}", fg=DANGER)
+        elif count > 0:
+            self._face_info.config(text=f"Enrolled ({count} encrypted vectors stored — 0 photos saved).", fg=SUCCESS)
+        else:
+            self._face_info.config(text="Not enrolled yet — click 'Enroll / Re-enroll Face ID' to enable camera unlock.", fg=WARNING)
+
+        if self.store.has_security_question:
+            self._sec_q_lbl.config(text=f"Security Question: {self.store.get_security_question()}", fg=SUCCESS)
+        else:
+            self._sec_q_lbl.config(text="Security Question: Not configured yet (recommended for password recovery)", fg=WARNING)
+
+    def _refresh_log(self) -> None:
+        for i in self._log_tree.get_children():
+            self._log_tree.delete(i)
+        for row in self.store.read_audit_log(120):
+            self._log_tree.insert("", "end", values=(row.get("ts", ""), row.get("event", ""), row.get("kind", ""), row.get("target", ""), row.get("method", "")))
+
+    def _do_lock_all(self) -> None:
+        self.on_lock_all()
+        self._banner_lbl.config(text="All open locked sessions cleared & re-locked.", fg=WARNING)
+        self.refresh_all()
+
+    def _do_toggle_guard(self) -> None:
+        self.on_toggle_guard(not self.guard_is_enabled())
+        self.refresh_all()
+
+    def _chrome_selected(self) -> Optional[tuple[str, str]]:
+        sel = self._chrome_tree.selection()
+        if not sel:
+            messagebox.showinfo("Select Profile", "Select a Chrome profile first.", parent=self.win)
+            return None
+        pdir = sel[0]
+        vals = self._chrome_tree.item(pdir, "values")
+        return pdir, str(vals[1])
+
+    def _chrome_lock_edit(self) -> None:
+        item = self._chrome_selected()
+        if not item:
+            return
+        pdir, label = item
+        existing = self.store.get_chrome_rule(pdir)
+        dlg = RuleEditDialog(
+            self.win,
+            "Edit Chrome Profile Lock" if existing else "Lock Chrome Profile",
+            f"Chrome: {label} [{pdir}]",
+            is_existing=existing is not None,
+            allow_face_id=existing.allow_face_id if existing else True,
+            allow_master_fallback=existing.allow_master_fallback if existing else False,
+            enabled=existing.enabled if existing else True,
+        )
+        if dlg.result:
+            self.store.set_chrome_lock(
+                profile_dir=pdir,
+                display_name=label,
+                password=dlg.result["password"],
+                enabled=dlg.result["enabled"],
+                allow_face_id=dlg.result["allow_face_id"],
+                allow_master_fallback=dlg.result["allow_master_fallback"],
+            )
+            self._refresh_chrome()
+
+    def _chrome_lock_all_profiles(self) -> None:
+        profiles = discover_chrome_profiles()
+        if not profiles:
+            messagebox.showinfo("No Profiles", "No Chrome profiles were found.", parent=self.win)
+            return
+        dlg = RuleEditDialog(
+            self.win,
+            "Lock ALL Chrome Profiles",
+            f"Apply a lock password to all {len(profiles)} discovered Chrome profiles (you can change individual passwords later).",
+            is_existing=False,
+            allow_face_id=True,
+            allow_master_fallback=False,
+            enabled=True,
+        )
+        if dlg.result and dlg.result["password"]:
+            for p in profiles:
+                self.store.set_chrome_lock(
+                    profile_dir=p.profile_dir,
+                    display_name=p.label,
+                    password=dlg.result["password"],
+                    enabled=dlg.result["enabled"],
+                    allow_face_id=dlg.result["allow_face_id"],
+                    allow_master_fallback=dlg.result["allow_master_fallback"],
+                )
+            self._refresh_chrome()
+            self._banner_lbl.config(text=f"Locked all {len(profiles)} Chrome profiles.", fg=SUCCESS)
+
+    def _chrome_remove(self) -> None:
+        item = self._chrome_selected()
+        if not item:
+            return
+        pdir, label = item
+        if not self.store.get_chrome_rule(pdir):
+            return
+        if messagebox.askyesno("Remove Lock", f"Remove lock from Chrome profile '{label}'?", parent=self.win):
+            self.store.remove_chrome_lock(pdir)
+            self._refresh_chrome()
+
+    def _chrome_create_shortcut(self) -> None:
+        item = self._chrome_selected()
+        if not item:
+            return
+        pdir, label = item
+        if not self.store.get_chrome_rule(pdir):
+            messagebox.showinfo("Lock First", "Lock this Chrome profile first, then create its shortcut.", parent=self.win)
+            return
+        lnk = create_chrome_gate_shortcut(self.app_entry, pdir, label)
+        messagebox.showinfo("Shortcut Created", f"Created pre-launch shortcut:\n{lnk}\n\nClicking it prompts AppLock BEFORE Chrome starts.", parent=self.win)
+
+    def _chrome_patch_shortcuts(self) -> None:
+        patched = patch_existing_chrome_shortcuts(self.store, self.app_entry)
+        if patched:
+            messagebox.showinfo("Shortcuts Wrapped", f"Wrapped {len(patched)} existing Chrome profile shortcut(s)!", parent=self.win)
+        else:
+            messagebox.showinfo("No Matching Shortcuts", "No existing Desktop/Start Menu shortcuts matched locked Chrome profiles.\nUse 'Desktop Shortcut' to create new pre-launch shortcuts.", parent=self.win)
+
+    def _app_add_browse(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.win,
+            title="Select Application Executable (.exe)",
+            filetypes=[("Executables", "*.exe"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self._lock_exe(Path(path).stem, path)
+
+    def _app_add_running(self) -> None:
+        picker = RunningAppPicker(self.win)
+        if picker.selected:
+            name, path = picker.selected
+            self._lock_exe(name, path)
+
+    def _lock_exe(self, display_name: str, exe_path: str) -> None:
+        if os.path.basename(exe_path).lower() in PROTECTED_EXE_NAMES:
+            messagebox.showerror("Protected Process", "Cannot lock critical Windows system processes.", parent=self.win)
+            return
+        existing = self.store.get_app_rule(exe_path)
+        dlg = RuleEditDialog(
+            self.win,
+            "Edit App Lock" if existing else "Lock Application",
+            f"{display_name}\n{exe_path}",
+            is_existing=existing is not None,
+            allow_face_id=existing.allow_face_id if existing else True,
+            allow_master_fallback=existing.allow_master_fallback if existing else False,
+            enabled=existing.enabled if existing else True,
+        )
+        if dlg.result:
+            self.store.set_app_lock(
+                exe_path=exe_path,
+                display_name=display_name,
+                password=dlg.result["password"],
+                enabled=dlg.result["enabled"],
+                allow_face_id=dlg.result["allow_face_id"],
+                allow_master_fallback=dlg.result["allow_master_fallback"],
+            )
+            self._refresh_apps()
+
+    def _app_edit(self) -> None:
+        sel = self._app_tree.selection()
+        if not sel:
+            return
+        vals = self._app_tree.item(sel[0], "values")
+        self._lock_exe(str(vals[0]), str(vals[3]))
+
+    def _app_remove(self) -> None:
+        sel = self._app_tree.selection()
+        if not sel:
+            return
+        vals = self._app_tree.item(sel[0], "values")
+        if messagebox.askyesno("Remove Lock", f"Remove lock from '{vals[0]}'?", parent=self.win):
+            self.store.remove_app_lock(str(vals[3]))
+            self._refresh_apps()
+
+    def _app_create_shortcut(self) -> None:
+        sel = self._app_tree.selection()
+        if not sel:
+            messagebox.showinfo("Select App", "Select a locked app first.", parent=self.win)
+            return
+        vals = self._app_tree.item(sel[0], "values")
+        lnk = create_app_gate_shortcut(self.app_entry, str(vals[3]), str(vals[0]))
+        messagebox.showinfo("Shortcut Created", f"Created pre-launch shortcut:\n{lnk}\n\nClicking it prompts AppLock BEFORE the app launches.", parent=self.win)
+
+    def _app_patch_shortcuts(self) -> None:
+        patched = patch_existing_app_shortcuts(self.store, self.app_entry)
+        if patched:
+            messagebox.showinfo("Shortcuts Wrapped", f"Wrapped {len(patched)} existing app shortcut(s)!", parent=self.win)
+        else:
+            messagebox.showinfo("No Matching Shortcuts", "No Desktop/Start Menu shortcuts matched your locked apps.", parent=self.win)
+
+    def _enroll_face(self) -> None:
+        ok, msg = models_available()
+        if not ok:
+            messagebox.showerror("Missing Models", msg, parent=self.win)
+            return
+        dlg = FaceEnrollDialog(self.win, self.store)
+        self.win.wait_window(dlg.win)
+        self._refresh_face_info()
+
+    def _clear_face(self) -> None:
+        if not self.store.has_face_enrolled:
+            return
+        if messagebox.askyesno("Clear Face Data", "Delete all enrolled Face ID vectors?", parent=self.win):
+            self.store.set_face_embeddings([])
+            self._refresh_face_info()
+
+    def _toggle_autostart(self) -> None:
+        try:
+            set_autostart_enabled(bool(self._autostart_var.get()), self.app_entry)
+            self.store.update_settings({"start_with_windows": bool(self._autostart_var.get())})
+        except Exception as exc:
+            messagebox.showerror("Auto-Start Error", str(exc), parent=self.win)
+
+    def _change_master_password(self) -> None:
+        dlg = RuleEditDialog(self.win, "Change Master Password", "AppLock Guard Master Password", is_existing=False, allow_face_id=False, allow_master_fallback=False)
+        if dlg.result and dlg.result["password"]:
+            self.store.set_master_password(dlg.result["password"])
+            self.store.log_event("master_changed", "system", "Master password updated", "password")
+            messagebox.showinfo("Updated", "Master password has been updated.", parent=self.win)
+
+    def _edit_security_question(self) -> None:
+        SecurityQuestionDialog(self.win, self.store)
+        self._refresh_face_info()
+
+    def _restore_shortcuts(self) -> None:
+        n = restore_all_patched_shortcuts(self.store)
+        messagebox.showinfo("Shortcuts Restored", f"Restored {n} original shortcut(s).", parent=self.win)
+
+    def _clear_log(self) -> None:
+        self.store.clear_audit_log()
+        self._refresh_log()

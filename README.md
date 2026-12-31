@@ -5,17 +5,18 @@ A Windows AppLock for locking **laptop apps (`.exe`)** and **individual Google C
 ## Key Features
 - **Per-Chrome-profile locking:** Discovers all Chrome profiles from Chrome's `Local State` and lets you assign a **separate password** to each profile.
 - **Pre-launch blocking + live guard:**
-  - **Gate Shortcuts:** Create Desktop shortcuts (or wrap existing Chrome profile shortcuts with automatic backup & restore) so AppLock prompts **before** Chrome or the app even launches.
-  - **Real-Time Guard:** Even if you open Chrome directly or switch profiles inside Chrome's profile picker, AppLock detects the exact profile window via Windows `IPropertyStore` (`RelaunchCommand`), immediately hides it (`SW_HIDE`), and closes it (`WM_CLOSE`) if cancelled. For standalone apps, it also pauses/suspends the process while locked and terminates it on cancel.
-  - **Every open requires unlocking:** Unlocking lasts only while that app/profile window stays open. Closing it (or clicking **Lock All Now**, or enabling **Re-lock on minimize**) clears the session immediately.
+  - **Gate Shortcuts:** Create Desktop shortcuts or wrap existing Chrome profile / app shortcuts with backup & restore so AppLock prompts **before** Chrome or the app even launches.
+  - **20 ms Process-Spawn Suspend:** Newly launched locked `.exe` apps are suspended via `NtSuspendProcess` in `<20 ms` before creating a window — preventing the 1-second app flash.
+  - **Real-Time Chrome Guard + Click-Shield:** Detects exact Chrome profile windows via `IPropertyStore`, cloaks + hides them immediately (`DWMWA_CLOAK` + `SW_HIDE`), and displays a full-screen dark shield with Win32 `AttachThreadInput` foreground focus so keystrokes never leak to background Chrome.
+  - **Every open requires unlocking:** Unlocking lasts only while that app/profile window stays open. Closing it or clicking **Lock All Open Now** clears sessions immediately.
 - **Strict Camera Face ID (NO Windows Hello PIN):**
   - Uses local OpenCV **YuNet** (face detection) + **SFace** (face recognition) ONNX models in `models/`.
   - Includes lightweight landmark-based liveness checking (blink or subtle head turn/nod + frame motion) to resist static photos.
-  - Stores **only** DPAPI-encrypted 128-d face embeddings — **zero photos** are saved on disk.
-- **Strong local storage:**
-  - Passwords hashed with **Argon2id**.
-  - Entire configuration and face embeddings encrypted with **Windows DPAPI** bound to your Windows account (`%LOCALAPPDATA%\AppLockGuard\config.dpapi`).
-  - Failed-attempt cooldown backoff.
+  - Stores **only** encrypted 128-d face embeddings — **zero photos** are saved on disk.
+- **Strong local encryption + Password Recovery:**
+  - Passwords and **Security Reset Question** answers are hashed with **Argon2id**.
+  - Config, face embeddings, and the activity log (`audit.enc`) are encrypted with **AES-256-GCM** using a 256-bit key protected by **Windows DPAPI** (`%LOCALAPPDATA%\AppLockGuard\`).
+  - Forgot-password recovery via your Security Question lets you reset passwords right from the lock screen.
 - **System Tray + Optional Auto-Start:** Runs quietly in the Windows tray (`Open Dashboard`, `Lock All Now`, `Pause Protection`, `Exit`).
 
 ## Why not native Windows Hello Face?

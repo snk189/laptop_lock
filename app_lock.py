@@ -14,11 +14,11 @@ import os
 import queue
 import subprocess
 import sys
-import threading
+import time
 import tkinter as tk
+from collections import deque
 from pathlib import Path
-from tkinter import messagebox
-from typing import Optional
+from typing import Callable, Optional
 
 APP_ENTRY = Path(__file__).resolve()
 if str(APP_ENTRY.parent) not in sys.path:
@@ -48,6 +48,29 @@ def _start_background_daemon() -> None:
     )
 
 
+def _make_rule_reset_cb(store: ConfigStore, rule: LockRule) -> Callable[[str], None]:
+    def _reset(new_pw: str) -> None:
+        if rule.kind == "chrome":
+            store.set_chrome_lock(
+                profile_dir=rule.key,
+                display_name=rule.display_name,
+                password=new_pw,
+                enabled=rule.enabled,
+                allow_face_id=rule.allow_face_id,
+                allow_master_fallback=rule.allow_master_fallback,
+            )
+        else:
+            store.set_app_lock(
+                exe_path=rule.exe_path or rule.key,
+                display_name=rule.display_name,
+                password=new_pw,
+                enabled=rule.enabled,
+                allow_face_id=rule.allow_face_id,
+                allow_master_fallback=rule.allow_master_fallback,
+            )
+    return _reset
+
+
 def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
     """Prompt BEFORE launching Chrome profile or app executable."""
     enable_dpi_awareness()
@@ -64,7 +87,6 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
         store.get_chrome_rule(target) if kind == "chrome" else store.get_app_rule(target)
     )
 
-    # If unlocked/unconfigured in AppLock, just launch normally
     if rule is None or not rule.enabled:
         root.destroy()
         _launch_target(kind, target)
@@ -86,6 +108,8 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
         verify_password_fn=lambda pw: store.verify_rule_password(rule, pw),
         allow_face_id=rule.allow_face_id,
         auto_start_camera=False,
+        on_reset_password=_make_rule_reset_cb(store, rule),
+        use_shield=True,
     )
     method = dlg.wait_modal()
     root.destroy()
@@ -96,12 +120,9 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
 
     store.log_event("unlocked_prelaunch", kind, rule.display_name, method)
 
-    # Ensure background guard is running and whitelist this single launch ticket
     resp = send_ipc_command(store.ipc_secret, {"cmd": "allow", "kind": kind, "key": rule.key})
     if resp is None:
         _start_background_daemon()
-        # Give daemon a brief moment to boot IPC, then send ticket
-        import time
         for _ in range(20):
             time.sleep(0.1)
             resp = send_ipc_command(store.ipc_secret, {"cmd": "allow", "kind": kind, "key": rule.key})
@@ -127,13 +148,15 @@ def _launch_target(kind: str, target: str) -> None:
 
 
 class AppLockController:
-    """Owns the Tkinter main loop, background Guard, IPC server, and Win32 tray icon."""
+    """Owns the Tkinter main loop, background Guard, serial prompt queue, IPC, and tray icon."""
 
     def __init__(self, store: ConfigStore, open_dashboard_on_start: bool = True):
         self.store = store
         self._open_on_start = open_dashboard_on_start
         self._ui_queue: queue.Queue = queue.Queue()
-        self._active_prompts: dict[str, LockPromptDialog] = {}
+        self._prompt_queue: deque[tuple[LockRule, str]] = deque()
+        self._queued_sids: set[str] = set()
+        self._active_prompt_sid: Optional[str] = None
         self._dashboard: Optional[DashboardWindow] = None
         self._master_prompt_open = False
         self._exiting = False
@@ -190,6 +213,8 @@ class AppLockController:
                 verify_password_fn=self.store.verify_master_password,
                 allow_face_id=True,
                 auto_start_camera=False,
+                on_reset_password=self.store.set_master_password,
+                use_shield=False,
             )
             res = dlg.wait_modal()
             return bool(res)
@@ -210,6 +235,7 @@ class AppLockController:
             store=self.store,
             app_entry=APP_ENTRY,
             guard_is_enabled=lambda: self.guard.is_enabled,
+            is_session_unlocked=self.guard.is_session_unlocked,
             on_toggle_guard=self._set_guard_enabled,
             on_lock_all=self._lock_all_now,
             on_exit_app=self._request_exit,
@@ -231,6 +257,8 @@ class AppLockController:
 
     def _lock_all_now(self) -> None:
         self.guard.lock_all_now()
+        if self._dashboard and self._dashboard.win.winfo_exists():
+            self._dashboard.refresh_all()
 
     def _request_exit(self) -> None:
         if self._exiting:
@@ -247,9 +275,20 @@ class AppLockController:
         except Exception:
             pass
 
-    def _show_lock_prompt(self, rule: LockRule, session_id: str) -> None:
-        if session_id in self._active_prompts:
+    def _enqueue_lock_prompt(self, rule: LockRule, session_id: str) -> None:
+        if session_id == self._active_prompt_sid or session_id in self._queued_sids:
             return
+        self._prompt_queue.append((rule, session_id))
+        self._queued_sids.add(session_id)
+        self._show_next_prompt()
+
+    def _show_next_prompt(self) -> None:
+        if self._active_prompt_sid is not None or not self._prompt_queue or self._exiting:
+            return
+
+        rule, session_id = self._prompt_queue.popleft()
+        self._queued_sids.discard(session_id)
+        self._active_prompt_sid = session_id
 
         title = f"Chrome: {rule.display_name}" if rule.kind == "chrome" else rule.display_name
         subtitle = (
@@ -259,13 +298,16 @@ class AppLockController:
         )
 
         def _done(method: Optional[str]) -> None:
-            self._active_prompts.pop(session_id, None)
+            self._active_prompt_sid = None
             if method:
                 self.guard.resolve_unlock(session_id, method)
             else:
                 self.guard.resolve_cancel(session_id, "cancelled")
+            if self._dashboard and self._dashboard.win.winfo_exists():
+                self._dashboard.refresh_all()
+            self.root.after(60, self._show_next_prompt)
 
-        dlg = LockPromptDialog(
+        LockPromptDialog(
             parent=self.root,
             store=self.store,
             title_label=title,
@@ -274,9 +316,10 @@ class AppLockController:
             verify_password_fn=lambda pw: self.store.verify_rule_password(rule, pw),
             allow_face_id=rule.allow_face_id,
             auto_start_camera=False,
+            on_reset_password=_make_rule_reset_cb(self.store, rule),
             on_done=_done,
+            use_shield=True,
         )
-        self._active_prompts[session_id] = dlg
 
     def _process_queue(self) -> None:
         if self._exiting:
@@ -286,7 +329,7 @@ class AppLockController:
                 item = self._ui_queue.get_nowait()
                 kind = item[0]
                 if kind == "lock_prompt":
-                    self._show_lock_prompt(item[1], item[2])
+                    self._enqueue_lock_prompt(item[1], item[2])
                 elif kind == "open_dashboard":
                     self._open_dashboard()
                 elif kind == "lock_all":
@@ -298,7 +341,7 @@ class AppLockController:
                     return
         except queue.Empty:
             pass
-        self.root.after(40, self._process_queue)
+        self.root.after(35, self._process_queue)
 
     def run(self) -> int:
         if not self.store.is_initialized:
@@ -306,7 +349,6 @@ class AppLockController:
             if not wiz.completed:
                 self.root.destroy()
                 return 0
-            # Recreate IPC secret ref if initialized fresh
             self.ipc.secret = self.store.ipc_secret
 
         self.ipc.start()
@@ -316,7 +358,7 @@ class AppLockController:
         if self._open_on_start:
             self.root.after(150, self._open_dashboard)
 
-        self.root.after(40, self._process_queue)
+        self.root.after(35, self._process_queue)
         self.root.mainloop()
         return 0
 
@@ -335,7 +377,6 @@ def main() -> int:
     if args.launch_app:
         return _run_prelaunch_gate(store, "app", normalize_exe_path(args.launch_app))
 
-    # Single-instance check: if guard is already running, tell it to open dashboard
     ping = send_ipc_command(store.ipc_secret, {"cmd": "ping"})
     if ping is not None and ping.get("ok"):
         if not args.daemon:

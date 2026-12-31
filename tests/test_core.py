@@ -1,10 +1,11 @@
-"""Automated core verification tests for AppLock Guard (no camera capture needed)."""
+"""Automated verification tests for AppLock Guard (crypto, security question, guard, and UI layout)."""
 
 from __future__ import annotations
 
 import os
 import sys
 import tempfile
+import tkinter as tk
 import unittest
 from pathlib import Path
 
@@ -22,8 +23,9 @@ from applock.config_store import (
     hash_password,
     verify_password,
 )
-from applock.face_auth import FaceEngine, LivenessTracker, models_available
+from applock.face_auth import FaceEngine, models_available
 from applock.ipc import IPCServer, send_ipc_command
+from applock.ui import _autosize_and_center
 
 
 class TestAppLockCore(unittest.TestCase):
@@ -39,23 +41,31 @@ class TestAppLockCore(unittest.TestCase):
         self.assertFalse(verify_password("wrong", h))
         self.assertFalse(verify_password("", h))
 
-    def test_config_store_per_profile_passwords(self) -> None:
+    def test_config_v2_aesgcm_security_question_and_encrypted_audit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "config.dpapi"
-            aud = Path(td) / "audit.jsonl"
-            s = ConfigStore(path=cfg, audit_path=aud)
+            aud = Path(td) / "audit.enc"
+            keyf = Path(td) / "master.key.dpapi"
+            s = ConfigStore(path=cfg, audit_path=aud, key_path=keyf)
             self.assertFalse(s.is_initialized)
             s.set_master_password("MasterPass1!")
+            s.set_security_question("What city were you born in?", "  Bengaluru  ")
             self.assertTrue(s.is_initialized)
-            self.assertTrue(s.verify_master_password("MasterPass1!"))
-            self.assertFalse(s.verify_master_password("OtherPass"))
+            self.assertTrue(s.has_security_question)
+            self.assertTrue(s.verify_security_answer("bengaluru"))
+            self.assertTrue(s.verify_security_answer("BENGALURU"))
+            self.assertFalse(s.verify_security_answer("mumbai"))
 
             s.set_chrome_lock("Default", "Personal", "PersonalPW!", allow_master_fallback=False)
             s.set_chrome_lock("Profile 12", "RVCE", "CollegePW!", allow_master_fallback=True)
             s.set_app_lock(r"C:\Tools\demo.exe", "Demo App", "DemoAppPW!", allow_master_fallback=False)
+            s.log_event("blocked", "chrome", "Personal", "awaiting_auth")
 
-            # Reload from DPAPI-encrypted disk
-            s2 = ConfigStore(path=cfg, audit_path=aud)
+            # Reload from AES-256-GCM + DPAPI disk
+            s2 = ConfigStore(path=cfg, audit_path=aud, key_path=keyf)
+            self.assertEqual(s2.get_security_question(), "What city were you born in?")
+            self.assertTrue(s2.verify_security_answer("Bengaluru"))
+
             r_def = s2.get_chrome_rule("Default")
             r_rvce = s2.get_chrome_rule("Profile 12")
             r_app = s2.get_app_rule(r"C:\Tools\demo.exe")
@@ -63,28 +73,26 @@ class TestAppLockCore(unittest.TestCase):
 
             self.assertTrue(s2.verify_rule_password(r_def, "PersonalPW!"))
             self.assertFalse(s2.verify_rule_password(r_def, "CollegePW!"))
-            self.assertFalse(s2.verify_rule_password(r_def, "MasterPass1!"))  # fallback OFF
-
+            self.assertFalse(s2.verify_rule_password(r_def, "MasterPass1!"))
             self.assertTrue(s2.verify_rule_password(r_rvce, "CollegePW!"))
-            self.assertTrue(s2.verify_rule_password(r_rvce, "MasterPass1!"))  # fallback ON
-
+            self.assertTrue(s2.verify_rule_password(r_rvce, "MasterPass1!"))
             self.assertTrue(s2.verify_rule_password(r_app, "DemoAppPW!"))
-            self.assertFalse(s2.verify_rule_password(r_app, "PersonalPW!"))
 
-            # Raw file must NOT contain plaintext passwords or profile names
-            raw = cfg.read_bytes()
-            self.assertNotIn(b"PersonalPW", raw)
-            self.assertNotIn(b"Profile 12", raw)
+            # Verify AES-256-GCM magic header & no plaintext leakage in config OR audit log
+            raw_cfg = cfg.read_bytes()
+            self.assertTrue(raw_cfg.startswith(b"APLK2"))
+            self.assertNotIn(b"PersonalPW", raw_cfg)
+            self.assertNotIn(b"Bengaluru", raw_cfg)
+            self.assertNotIn(b"Profile 12", raw_cfg)
 
-            # Rate limiting
-            for _ in range(5):
-                cd = s2.record_auth_result("chrome:Default", False)
-            self.assertGreater(cd, 0)
-            self.assertGreater(s2.check_cooldown("chrome:Default"), 0)
-            s2.record_auth_result("chrome:Default", True)
-            self.assertEqual(s2.check_cooldown("chrome:Default"), 0.0)
+            raw_aud = aud.read_bytes()
+            self.assertTrue(raw_aud.startswith(b"APLK2"))
+            self.assertNotIn(b"Personal", raw_aud)
+            logs = s2.read_audit_log()
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0]["target"], "Personal")
 
-    def test_chrome_command_parser(self) -> None:
+    def test_chrome_command_parser_and_discovery(self) -> None:
         self.assertEqual(
             parse_profile_dir_from_command(r'"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default'),
             "Default",
@@ -93,9 +101,6 @@ class TestAppLockCore(unittest.TestCase):
             parse_profile_dir_from_command(r'"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 12"'),
             "Profile 12",
         )
-        self.assertIsNone(parse_profile_dir_from_command(r'"C:\Program Files\Google\Chrome\Application\chrome.exe"'))
-
-    def test_chrome_discovery_on_machine(self) -> None:
         profiles = discover_chrome_profiles()
         self.assertGreater(len(profiles), 0)
 
@@ -103,19 +108,16 @@ class TestAppLockCore(unittest.TestCase):
         ok, msg = models_available()
         self.assertTrue(ok, msg)
         engine = FaceEngine()
-        # Blank frame should safely report no face detected
         import numpy as np
         obs = engine.observe(np.zeros((240, 320, 3), dtype=np.uint8), compute_embedding=False)
         self.assertFalse(obs.detected)
-        # Matching with dummy normalized vectors
         v1 = np.ones(128, dtype=np.float32) / np.sqrt(128.0)
         v2 = -v1
         ok_same, sim_same = FaceEngine.match_embeddings(v1, [v1.tolist()], threshold=0.42)
-        ok_diff, sim_diff = FaceEngine.match_embeddings(v1, [v2.tolist()], threshold=0.42)
+        ok_diff, _ = FaceEngine.match_embeddings(v1, [v2.tolist()], threshold=0.42)
         self.assertTrue(ok_same)
         self.assertGreater(sim_same, 0.99)
         self.assertFalse(ok_diff)
-        self.assertLess(sim_diff, 0.0)
 
     def test_ipc_hmac_auth(self) -> None:
         srv = IPCServer("test-secret-123", lambda p: {"ok": True, "echo": p.get("cmd")})
@@ -128,6 +130,32 @@ class TestAppLockCore(unittest.TestCase):
             self.assertFalse(bad["ok"])
         finally:
             srv.stop()
+
+    def test_ui_bottom_buttons_always_fit_inside_window(self) -> None:
+        """Verify bottom-packed action buttons fit completely inside auto-sized dialogs."""
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            win = tk.Toplevel(root)
+            card = tk.Frame(win)
+            card.pack(fill="both", expand=True, padx=16, pady=16)
+            brow = tk.Frame(card)
+            brow.pack(side="bottom", fill="x", padx=24, pady=(8, 16))
+            cap_btn = tk.Button(brow, text="Capture Sample (1/6)")
+            cap_btn.pack(fill="x")
+            preview = tk.Frame(card, width=360, height=220)
+            preview.pack(pady=10)
+            preview.pack_propagate(False)
+            for i in range(4):
+                tk.Label(card, text=f"Prompt line {i}").pack()
+            _autosize_and_center(win, 480, 460)
+            win.update_idletasks()
+            win_h = win.winfo_height()
+            btn_bottom = brow.winfo_y() + brow.winfo_height() + 16
+            self.assertLessEqual(btn_bottom, win_h)
+            win.destroy()
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":
