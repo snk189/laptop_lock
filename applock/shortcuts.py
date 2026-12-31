@@ -128,6 +128,19 @@ def create_app_gate_shortcut(
     return lnk_path
 
 
+def is_taskbar_chrome_wrapped(app_entry: Path) -> bool:
+    """Return True if the Taskbar pinned Chrome shortcut routes through AppLock."""
+    tb = Path(os.environ.get("APPDATA", "")) / r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
+    if not tb.is_dir():
+        return False
+    marker = str(app_entry).lower()
+    for lnk in tb.glob("*.lnk"):
+        info = _read_lnk(lnk)
+        if info and marker in info.get("arguments", "").lower():
+            return True
+    return False
+
+
 def patch_existing_chrome_shortcuts(store: ConfigStore, app_entry: Path) -> list[str]:
     """Wrap Taskbar, Desktop, and Start Menu Chrome shortcuts so AppLock runs BEFORE Chrome."""
     locked_dirs = {r.key for r in store.list_chrome_rules() if r.enabled}

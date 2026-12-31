@@ -12,10 +12,12 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import os
 import queue
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from collections import deque
@@ -29,6 +31,7 @@ if str(APP_ENTRY.parent) not in sys.path:
 from applock import APP_NAME
 from applock.chrome_utils import launch_chrome_profile
 from applock.config_store import ConfigStore, LockRule, normalize_exe_path
+from applock.face_auth import get_face_engine, models_available
 from applock.guard import AppLockGuard
 from applock.ifeo import launch_bypassing_ifeo
 from applock.ipc import IPCServer, send_ipc_command
@@ -429,12 +432,35 @@ class AppLockController:
         self.guard.start()
         self.tray.start()
 
+        # Pre-warm ONNX face engine in background so lock prompts open camera instantaneously
+        threading.Thread(
+            target=lambda: get_face_engine() if models_available()[0] else None,
+            name="AppLockFaceWarmup",
+            daemon=True,
+        ).start()
+
         if self._open_on_start:
             self.root.after(150, self._open_dashboard)
 
         self.root.after(35, self._process_queue)
         self.root.mainloop()
         return 0
+
+
+_SINGLETON_MUTEX_HANDLE = None
+
+
+def _acquire_single_instance_mutex() -> bool:
+    """Ensure only ONE AppLock Guard daemon runs per Windows user session."""
+    global _SINGLETON_MUTEX_HANDLE
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, "Local\\AppLockGuard_Singleton_v1")
+    last_err = kernel32.GetLastError()
+    _SINGLETON_MUTEX_HANDLE = handle
+    ERROR_ALREADY_EXISTS = 183
+    return last_err != ERROR_ALREADY_EXISTS
 
 
 def main() -> int:
@@ -458,6 +484,11 @@ def main() -> int:
         return _run_prelaunch_gate(store, "chrome", args.launch_chrome)
     if args.launch_app:
         return _run_prelaunch_gate(store, "app", normalize_exe_path(args.launch_app))
+
+    if not _acquire_single_instance_mutex():
+        if not args.daemon:
+            send_ipc_command(store.ipc_secret, {"cmd": "dashboard"})
+        return 0
 
     ping = send_ipc_command(store.ipc_secret, {"cmd": "ping"})
     if ping is not None and ping.get("ok"):

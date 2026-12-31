@@ -27,6 +27,7 @@ from .config_store import (
 from .face_auth import (
     FaceEngine,
     LivenessTracker,
+    get_face_engine,
     list_cameras,
     models_available,
     open_camera,
@@ -41,6 +42,7 @@ from .ifeo import (
 from .shortcuts import (
     create_app_gate_shortcut,
     create_chrome_gate_shortcut,
+    is_taskbar_chrome_wrapped,
     patch_existing_app_shortcuts,
     patch_existing_chrome_shortcuts,
     restore_all_patched_shortcuts,
@@ -593,8 +595,9 @@ class LockPromptDialog:
         for delay in (30, 120, 260):
             self.win.after(delay, self._focus_prompt)
         if self.face_available and auto_start_camera:
-            self.win.after(180, self._start_camera)
-        self.win.after(40, self._poll_camera_queue)
+            # Start camera immediately without artificial delay
+            self._start_camera()
+        self.win.after(30, self._poll_camera_queue)
         self.win.after(250, self._refresh_cooldown)
 
     def _focus_prompt(self) -> None:
@@ -688,7 +691,7 @@ class LockPromptDialog:
         gallery = self.store.get_face_embeddings()
 
         try:
-            engine = FaceEngine()
+            engine = get_face_engine()
         except Exception as exc:
             self._push_cam(("error", str(exc)))
             return
@@ -863,12 +866,11 @@ class FaceEnrollDialog:
         cam_row.pack(pady=(0, 6))
         tk.Label(cam_row, text="Camera:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left", padx=(0, 6))
         self._cam_var = tk.StringVar(value=str(store.get_setting("camera_index", 0)))
-        cams = [str(i) for i in list_cameras(4)] or ["0"]
-        if self._cam_var.get() not in cams:
-            self._cam_var.set(cams[0])
-        cam_menu = ttk.Combobox(cam_row, textvariable=self._cam_var, values=cams, width=6, state="readonly")
-        cam_menu.pack(side="left")
-        cam_menu.bind("<<ComboboxSelected>>", lambda _e: self._restart_camera())
+        self._cam_menu = ttk.Combobox(cam_row, textvariable=self._cam_var, values=["0", "1", "2"], width=6, state="readonly")
+        self._cam_menu.pack(side="left")
+        self._cam_menu.bind("<<ComboboxSelected>>", lambda _e: self._restart_camera())
+        # Populate available cameras asynchronously so dialog opens instantaneously!
+        threading.Thread(target=self._probe_cameras_async, daemon=True).start()
 
         self._preview_box = tk.Frame(card, bg="#0a0e17", width=360, height=220, highlightthickness=1, highlightbackground=BORDER)
         self._preview_box.pack(pady=(4, 8))
@@ -896,6 +898,14 @@ class FaceEnrollDialog:
     def _request_capture(self) -> None:
         self._capture_requested = True
 
+    def _probe_cameras_async(self) -> None:
+        cams = [str(i) for i in list_cameras(3)] or ["0"]
+        if not self._closed:
+            try:
+                self.win.after(0, lambda: self._cam_menu.config(values=cams))
+            except Exception:
+                pass
+
     def _restart_camera(self) -> None:
         self._stop.set()
         if self._thread and self._thread.is_alive():
@@ -912,7 +922,7 @@ class FaceEnrollDialog:
 
     def _worker(self, cam_idx: int) -> None:
         try:
-            engine = FaceEngine()
+            engine = get_face_engine()
         except Exception as exc:
             self._q.put(("error", str(exc)))
             return
@@ -1385,15 +1395,18 @@ class DashboardWindow:
     # --- Chrome Profiles Tab ---
     def _build_chrome_tab(self) -> None:
         top = tk.Frame(self._tab_chrome, bg=BG)
-        top.pack(fill="x", padx=4, pady=(12, 8))
+        top.pack(fill="x", padx=4, pady=(12, 4))
         tk.Label(
             top,
-            text="Lock individual Chrome profiles with separate passwords + optional Camera Face ID.",
+            text="Lock individual Chrome profiles with separate passwords + automatic Camera Face ID.",
             bg=BG,
             fg=TEXT_MUTED,
             font=(FONT, 9),
         ).pack(side="left")
         _btn(top, "Refresh Profiles", self._refresh_chrome, bg=SURFACE_ALT, hover="#283548").pack(side="right")
+
+        self._tb_status_lbl = tk.Label(self._tab_chrome, text="", bg=BG, fg=TEXT_MUTED, font=(FONT, 8, "bold"))
+        self._tb_status_lbl.pack(anchor="w", padx=4, pady=(0, 6))
 
         btns = tk.Frame(self._tab_chrome, bg=BG)
         btns.pack(side="bottom", fill="x", padx=4, pady=(6, 8))
@@ -1608,6 +1621,11 @@ class DashboardWindow:
         self._refresh_log()
 
     def _refresh_chrome(self) -> None:
+        if hasattr(self, "_tb_status_lbl"):
+            if is_taskbar_chrome_wrapped(self.app_entry):
+                self._tb_status_lbl.config(text="Taskbar Chrome Shortcut: WRAPPED (prompts AppLock before Chrome runs)", fg=SUCCESS)
+            else:
+                self._tb_status_lbl.config(text="Taskbar Chrome Shortcut: NOT WRAPPED — click 'Wrap Chrome Shortcuts' below for pre-launch lock", fg=WARNING)
         for i in self._chrome_tree.get_children():
             self._chrome_tree.delete(i)
         self._profiles = discover_chrome_profiles()
@@ -1756,10 +1774,11 @@ class DashboardWindow:
 
     def _chrome_patch_shortcuts(self) -> None:
         patched = patch_existing_chrome_shortcuts(self.store, self.app_entry)
+        self._refresh_chrome()
         if patched:
-            messagebox.showinfo("Shortcuts Wrapped", f"Wrapped {len(patched)} existing Chrome profile shortcut(s)!", parent=self.win)
+            messagebox.showinfo("Shortcuts Wrapped", f"Wrapped {len(patched)} Chrome shortcut(s):\n" + "\n".join(patched), parent=self.win)
         else:
-            messagebox.showinfo("No Matching Shortcuts", "No existing Desktop/Start Menu shortcuts matched locked Chrome profiles.\nUse 'Desktop Shortcut' to create new pre-launch shortcuts.", parent=self.win)
+            messagebox.showinfo("No Matching Shortcuts", "No new Desktop/Taskbar/Start Menu Chrome shortcuts needed wrapping.\n(Either already wrapped, or lock at least one Chrome profile first.)", parent=self.win)
 
     def _app_add_browse(self) -> None:
         path = filedialog.askopenfilename(

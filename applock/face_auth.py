@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,17 +49,14 @@ def _normalize_frame_bgr(frame: np.ndarray) -> np.ndarray:
 
 
 def open_camera(index: int = 0) -> Optional[cv2.VideoCapture]:
-    """Open a camera device using DirectShow on Windows with fallback."""
+    """Open a camera device fast (skip slow property renegotiation when default works)."""
     backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY] if os.name == "nt" else [cv2.CAP_ANY]
     for backend in backends:
         cap = None
         try:
             cap = cv2.VideoCapture(index, backend)
             if cap is not None and cap.isOpened():
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                # Warm up grab test
+                # Only set buffer size/res if frame isn't already usable (avoids ~600ms driver reset)
                 ok, frame = cap.read()
                 if ok and frame is not None and frame.size > 0:
                     return cap
@@ -105,7 +103,7 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 
 class FaceEngine:
-    """Thread-affine OpenCV YuNet detector + SFace recognizer."""
+    """Thread-safe OpenCV YuNet detector + SFace recognizer."""
 
     def __init__(self, score_threshold: float = 0.72, nms_threshold: float = 0.3):
         ok, msg = models_available()
@@ -113,6 +111,7 @@ class FaceEngine:
             raise FileNotFoundError(msg)
         self.score_threshold = score_threshold
         self.nms_threshold = nms_threshold
+        self._lock = threading.Lock()
         self._input_size = (320, 320)
         self._detector = cv2.FaceDetectorYN_create(
             str(YUNET_MODEL), "", self._input_size, score_threshold, nms_threshold, 5000
@@ -125,54 +124,52 @@ class FaceEngine:
             return FaceObservation(detected=False)
 
         h, w = frame.shape[:2]
-        if (w, h) != self._input_size:
-            self._detector.setInputSize((w, h))
-            self._input_size = (w, h)
+        with self._lock:
+            if (w, h) != self._input_size:
+                self._detector.setInputSize((w, h))
+                self._input_size = (w, h)
 
-        _, faces = self._detector.detect(frame)
-        if faces is None or len(faces) == 0:
-            return FaceObservation(detected=False, face_count=0)
+            _, faces = self._detector.detect(frame)
+            if faces is None or len(faces) == 0:
+                return FaceObservation(detected=False, face_count=0)
 
-        # Pick the largest high-confidence face
-        best_idx = int(np.argmax(faces[:, 2] * faces[:, 3]))
-        face = faces[best_idx]
-        x, y, bw, bh = [int(v) for v in face[:4]]
-        score = float(face[14])
+            best_idx = int(np.argmax(faces[:, 2] * faces[:, 3]))
+            face = faces[best_idx]
+            x, y, bw, bh = [int(v) for v in face[:4]]
+            score = float(face[14])
 
-        # Ignore tiny distant faces (must span at least ~12% of frame height)
-        if bh < max(48, int(h * 0.12)) or bw < 48:
-            return FaceObservation(detected=False, face_count=len(faces))
+            if bh < max(48, int(h * 0.12)) or bw < 48:
+                return FaceObservation(detected=False, face_count=len(faces))
 
-        landmarks = face[4:14].reshape(5, 2).astype(np.float32)
-        r_eye, l_eye, nose, r_mouth, l_mouth = landmarks
-        eye_dist = max(1.0, float(np.linalg.norm(l_eye - r_eye)))
-        eye_mid = (r_eye + l_eye) * 0.5
-        mouth_mid = (r_mouth + l_mouth) * 0.5
-        eye_to_mouth = max(1.0, float(np.linalg.norm(mouth_mid - eye_mid)))
+            landmarks = face[4:14].reshape(5, 2).astype(np.float32)
+            r_eye, l_eye, nose, r_mouth, l_mouth = landmarks
+            eye_dist = max(1.0, float(np.linalg.norm(l_eye - r_eye)))
+            eye_mid = (r_eye + l_eye) * 0.5
+            mouth_mid = (r_mouth + l_mouth) * 0.5
+            eye_to_mouth = max(1.0, float(np.linalg.norm(mouth_mid - eye_mid)))
 
-        yaw_ratio = float((nose[0] - eye_mid[0]) / eye_dist)
-        pitch_ratio = float((nose[1] - eye_mid[1]) / eye_to_mouth)
+            yaw_ratio = float((nose[0] - eye_mid[0]) / eye_dist)
+            pitch_ratio = float((nose[1] - eye_mid[1]) / eye_to_mouth)
 
-        # Simple eye-patch variance/intensity metric for blink detection
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        ey_vals = []
-        r = max(4, int(eye_dist * 0.16))
-        for ex, ey in (r_eye, l_eye):
-            ix, iy = int(ex), int(ey)
-            x1, x2 = max(0, ix - r), min(w, ix + r)
-            y1, y2 = max(0, iy - r), min(h, iy + r)
-            if x2 > x1 and y2 > y1:
-                patch = gray[y1:y2, x1:x2]
-                ey_vals.append(float(np.std(patch)))
-        eye_metric = float(np.mean(ey_vals)) if ey_vals else 0.0
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            ey_vals = []
+            r = max(4, int(eye_dist * 0.16))
+            for ex, ey in (r_eye, l_eye):
+                ix, iy = int(ex), int(ey)
+                x1, x2 = max(0, ix - r), min(w, ix + r)
+                y1, y2 = max(0, iy - r), min(h, iy + r)
+                if x2 > x1 and y2 > y1:
+                    patch = gray[y1:y2, x1:x2]
+                    ey_vals.append(float(np.std(patch)))
+            eye_metric = float(np.mean(ey_vals)) if ey_vals else 0.0
 
-        emb = None
-        if compute_embedding:
-            aligned = self._recognizer.alignCrop(frame, face)
-            feat = self._recognizer.feature(aligned).flatten().astype(np.float32)
-            norm = float(np.linalg.norm(feat))
-            if norm > 0:
-                emb = feat / norm
+            emb = None
+            if compute_embedding:
+                aligned = self._recognizer.alignCrop(frame, face)
+                feat = self._recognizer.feature(aligned).flatten().astype(np.float32)
+                norm = float(np.linalg.norm(feat))
+                if norm > 0:
+                    emb = feat / norm
 
         return FaceObservation(
             detected=True,
@@ -202,6 +199,21 @@ class FaceEngine:
             ok = top2[0] >= threshold and top2[1] >= (threshold - 0.07)
             return ok, best
         return best >= threshold, best
+
+
+_ENGINE_LOCK = threading.Lock()
+_CACHED_ENGINE: Optional[FaceEngine] = None
+
+
+def get_face_engine() -> FaceEngine:
+    """Return a cached FaceEngine singleton so prompts don't reload 38MB ONNX each time."""
+    global _CACHED_ENGINE
+    if _CACHED_ENGINE is not None:
+        return _CACHED_ENGINE
+    with _ENGINE_LOCK:
+        if _CACHED_ENGINE is None:
+            _CACHED_ENGINE = FaceEngine()
+        return _CACHED_ENGINE
 
 
 class LivenessTracker:

@@ -109,9 +109,10 @@ def _cloak_hwnd(hwnd: int, cloak: bool) -> None:
 
 
 def _hide_hwnd(hwnd: int) -> None:
+    """Cloak via DWM (zero target-thread wait) and hide asynchronously (never deadlocks suspended PIDs!)."""
     _cloak_hwnd(hwnd, True)
     try:
-        win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
+        ctypes.windll.user32.ShowWindowAsync(wt.HWND(hwnd), win32con.SW_HIDE)
     except Exception:
         pass
 
@@ -119,9 +120,10 @@ def _hide_hwnd(hwnd: int) -> None:
 def _show_hwnd(hwnd: int) -> None:
     _cloak_hwnd(hwnd, False)
     try:
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+        user32 = ctypes.windll.user32
+        user32.ShowWindowAsync(wt.HWND(hwnd), win32con.SW_SHOW)
         if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            user32.ShowWindowAsync(wt.HWND(hwnd), win32con.SW_RESTORE)
     except Exception:
         pass
 
@@ -410,10 +412,13 @@ class AppLockGuard:
             if rule.kind == "chrome":
                 if hwnds:
                     self._unlocked_chrome[session_id] = hwnds
-                self._allow_tickets[session_id] = time.monotonic() + 12.0
+                    self._allow_tickets.pop(session_id, None)
+                else:
+                    # Launcher PID only — short one-shot ticket until window appears
+                    self._allow_tickets[session_id] = time.monotonic() + 8.0
             else:
                 self._unlocked_apps[session_id] = {"hwnds": hwnds, "pids": all_pids}
-                self._allow_tickets[session_id] = time.monotonic() + 8.0
+                self._allow_tickets.pop(session_id, None)
 
         for pid in susp_pids:
             _resume_pid(pid)
@@ -590,6 +595,7 @@ class AppLockGuard:
 
                 ticket_exp = self._allow_tickets.get(sid, 0.0)
                 if ticket_exp > now:
+                    self._allow_tickets.pop(sid, None)
                     self._unlocked_apps[sid] = {"hwnds": set(), "pids": {pid}}
                     continue
                 elif ticket_exp > 0.0:
@@ -619,6 +625,7 @@ class AppLockGuard:
 
                 ticket_exp = self._allow_tickets.get(sid, 0.0)
                 if ticket_exp > now:
+                    self._allow_tickets.pop(sid, None)
                     self._known_chrome_browser_pids.add(pid)
                     continue
                 elif ticket_exp > 0.0:
@@ -709,6 +716,7 @@ class AppLockGuard:
             return
 
         trigger_prompt = False
+        need_hide = False
         with self._lock:
             if rule.kind == "chrome":
                 if session_id in self._unlocked_chrome:
@@ -723,6 +731,7 @@ class AppLockGuard:
 
             ticket_exp = self._allow_tickets.get(session_id, 0.0)
             if ticket_exp > now:
+                self._allow_tickets.pop(session_id, None)
                 if rule.kind == "chrome":
                     self._unlocked_chrome[session_id] = {hwnd}
                 else:
@@ -731,9 +740,7 @@ class AppLockGuard:
             elif ticket_exp > 0.0:
                 self._allow_tickets.pop(session_id, None)
 
-            # UNAUTHORIZED -> cloak + SW_HIDE immediately!
-            _hide_hwnd(hwnd)
-
+            need_hide = True
             pend = self._pending.get(session_id)
             if pend is None:
                 pend = PendingLock(session_id=session_id, rule=rule)
@@ -746,6 +753,9 @@ class AppLockGuard:
                 if _suspend_pid(pid):
                     pend.suspended_pids.add(pid)
 
+        if need_hide:
+            _hide_hwnd(hwnd)
+
         if trigger_prompt:
             self.store.log_event("blocked", rule.kind, rule.display_name, "awaiting_auth")
             try:
@@ -757,7 +767,8 @@ class AppLockGuard:
         relock_on_min = bool(self.store.get_setting("relock_on_minimize", False))
         with self._lock:
             for sid, hwnds in list(self._unlocked_chrome.items()):
-                alive = {h for h in hwnds if win32gui.IsWindow(h)}
+                # Chrome often keeps invisible/closed HWNDs alive; require IsWindowVisible!
+                alive = {h for h in hwnds if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h)}
                 if not alive:
                     self._unlocked_chrome.pop(sid, None)
                     continue
@@ -767,7 +778,7 @@ class AppLockGuard:
                 self._unlocked_chrome[sid] = alive
 
             for sid, sess in list(self._unlocked_apps.items()):
-                alive_h = {h for h in sess["hwnds"] if win32gui.IsWindow(h)}
+                alive_h = {h for h in sess["hwnds"] if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h)}
                 alive_p = {p for p in sess["pids"] if psutil.pid_exists(p)}
                 if not alive_p and not alive_h:
                     self._unlocked_apps.pop(sid, None)
