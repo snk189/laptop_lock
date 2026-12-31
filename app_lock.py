@@ -466,6 +466,7 @@ def _acquire_single_instance_mutex() -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="AppLock Guard for Windows Apps & Chrome Profiles")
     parser.add_argument("--daemon", action="store_true", help="Run silently in system tray")
+    parser.add_argument("--lock-all", action="store_true", help="Lock and minimize all currently open locked sessions")
     parser.add_argument("--launch-chrome", metavar="PROFILE_DIR", help="Pre-launch lock gate for a Chrome profile")
     parser.add_argument("--launch-chrome-picker", action="store_true", help="Profile picker + lock gate before Chrome starts")
     parser.add_argument("--launch-app", metavar="EXE_PATH", help="Pre-launch lock gate for a Windows app")
@@ -474,6 +475,9 @@ def main() -> int:
 
     store = ConfigStore()
 
+    if args.lock_all:
+        send_ipc_command(store.ipc_secret, {"cmd": "lock_all"})
+        return 0
     if args.ifeo_gate:
         target = args.ifeo_gate[0]
         extra = args.ifeo_gate[1:]

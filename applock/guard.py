@@ -252,6 +252,7 @@ class PendingLock:
     hwnds: set[int] = field(default_factory=set)
     pids: set[int] = field(default_factory=set)
     suspended_pids: set[int] = field(default_factory=set)
+    was_resting: bool = False  # True if restored from Lock All (cancel re-minimizes instead of killing!)
     created_ts: float = field(default_factory=time.monotonic)
 
 
@@ -292,6 +293,9 @@ class AppLockGuard:
         self._allow_tickets: dict[str, float] = {}
         # Currently blocked & awaiting unlock (session_id -> PendingLock)
         self._pending: dict[str, PendingLock] = {}
+        # Windows minimized by "Lock All Open Now": sit quietly until user restores/focuses them
+        # hwnd -> (rule, session_id, grace_until_ts)
+        self._locked_resting_hwnds: dict[int, tuple[LockRule, str, float]] = {}
         # Brief ignore while WM_CLOSE finishes (hwnd -> expiry)
         self._closing_hwnds: dict[int, float] = {}
         # Brief ignore while terminated PIDs exit (pid -> expiry)
@@ -357,14 +361,60 @@ class AppLockGuard:
             self._allow_tickets[sid] = time.monotonic() + ttl_seconds
 
     def lock_all_now(self) -> int:
-        """Clear all unlocked sessions and immediately lock/hide open protected apps & Chrome profiles."""
+        """Clear all unlocked sessions and minimize open locked windows without stopping background processes.
+
+        Minimized locked windows stay quiet until someone tries to restore/focus them,
+        at which point AppLock hides them and requires Password / Camera Face ID.
+        """
+        to_minimize: list[tuple[int, LockRule, str]] = []
         with self._lock:
             count = len(self._unlocked_chrome) + len(self._unlocked_apps)
+            for sid, hwnds in list(self._unlocked_chrome.items()):
+                pdir = sid[len("chrome:"):]
+                rule = self._chrome_rules.get(pdir)
+                for h in hwnds:
+                    if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h):
+                        if rule:
+                            to_minimize.append((h, rule, sid))
+            for sid, sess in list(self._unlocked_apps.items()):
+                norm = sid[len("app:"):]
+                rule = self._app_rules.get(norm)
+                hwnds_set = set(sess.get("hwnds", set()))
+                pids_set = set(sess.get("pids", set()))
+                if not hwnds_set and pids_set:
+                    # Find visible top-level windows belonging to these PIDs
+                    found_h: list[int] = []
+                    def _find_pid_wins(h, _):
+                        if win32gui.IsWindowVisible(h) and not win32gui.GetWindow(h, win32con.GW_OWNER):
+                            try:
+                                _, wpid = win32process.GetWindowThreadProcessId(h)
+                                if wpid in pids_set:
+                                    found_h.append(h)
+                            except Exception:
+                                pass
+                        return True
+                    try:
+                        win32gui.EnumWindows(_find_pid_wins, None)
+                    except Exception:
+                        pass
+                    hwnds_set.update(found_h)
+                for h in hwnds_set:
+                    if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h):
+                        if rule:
+                            to_minimize.append((h, rule, sid))
+
             self._unlocked_chrome.clear()
             self._unlocked_apps.clear()
             self._allow_tickets.clear()
-        self._scan_processes()
-        self._scan_windows()
+            grace_until = time.monotonic() + 0.6
+            for h, rule, sid in to_minimize:
+                self._locked_resting_hwnds[h] = (rule, sid, grace_until)
+
+        for h, _rule, _sid in to_minimize:
+            try:
+                ctypes.windll.user32.ShowWindowAsync(wt.HWND(h), win32con.SW_MINIMIZE)
+            except Exception:
+                pass
         return count
 
     def start(self) -> None:
@@ -437,7 +487,11 @@ class AppLockGuard:
         self.store.log_event("unlocked", rule.kind, rule.display_name, method)
 
     def resolve_cancel(self, session_id: str, reason: str = "cancelled") -> None:
-        """Called when user cancels or closes lock prompt. Prevents app/profile from opening."""
+        """Called when user cancels or closes lock prompt.
+
+        For fresh launches: closes/terminates so it never opens.
+        For windows locked via Lock All (was_resting=True): re-minimizes safely without killing background work.
+        """
         with self._lock:
             pend = self._pending.pop(session_id, None)
             if not pend:
@@ -446,11 +500,31 @@ class AppLockGuard:
             pids = set(pend.pids)
             susp = set(pend.suspended_pids)
             rule = pend.rule
+            was_resting = pend.was_resting
             now = time.monotonic()
-            for h in hwnds:
-                self._closing_hwnds[h] = now + 4.0
-            for p in pids:
-                self._terminating_pids[p] = now + 4.0
+            if was_resting:
+                grace_until = now + 0.6
+                for h in hwnds:
+                    if win32gui.IsWindow(h):
+                        self._locked_resting_hwnds[h] = (rule, session_id, grace_until)
+            else:
+                for h in hwnds:
+                    self._closing_hwnds[h] = now + 4.0
+                for p in pids:
+                    self._terminating_pids[p] = now + 4.0
+
+        if was_resting:
+            for pid in susp:
+                _resume_pid(pid)
+            for hwnd in hwnds:
+                if win32gui.IsWindow(hwnd):
+                    _cloak_hwnd(hwnd, False)
+                    try:
+                        ctypes.windll.user32.ShowWindowAsync(wt.HWND(hwnd), win32con.SW_SHOWMINNOACTIVE)
+                    except Exception:
+                        pass
+            self.store.log_event(reason, rule.kind, rule.display_name, "reminimized")
+            return
 
         if rule.kind == "app" and pids:
             for pid in pids:
@@ -593,6 +667,10 @@ class AppLockGuard:
                     sess["pids"].add(pid)
                     continue
 
+                # Do not suspend a process whose window is simply minimized-resting from Lock All
+                if any(r_sid == sid for (_r, r_sid, _g) in self._locked_resting_hwnds.values()):
+                    continue
+
                 ticket_exp = self._allow_tickets.get(sid, 0.0)
                 if ticket_exp > now:
                     self._allow_tickets.pop(sid, None)
@@ -608,7 +686,7 @@ class AppLockGuard:
                     prompts_to_fire.append((rule, sid))
 
                 pend.pids.add(pid)
-                if pid not in pend.suspended_pids:
+                if not pend.was_resting and pid not in pend.suspended_pids:
                     if _suspend_pid(pid):
                         pend.suspended_pids.add(pid)
 
@@ -638,7 +716,7 @@ class AppLockGuard:
                     prompts_to_fire.append((rule, sid))
 
                 pend.pids.add(pid)
-                if pid not in pend.suspended_pids:
+                if not pend.was_resting and pid not in pend.suspended_pids:
                     if _suspend_pid(pid):
                         pend.suspended_pids.add(pid)
                 self._known_chrome_browser_pids.add(pid)
@@ -672,12 +750,42 @@ class AppLockGuard:
             app_rules = self._app_rules
             if not chrome_rules and not app_rules:
                 return
+            # Check if this HWND was minimized by Lock All
+            resting_entry = self._locked_resting_hwnds.get(hwnd)
+            if resting_entry is not None:
+                rest_rule, rest_sid, grace_until = resting_entry
+                if now < grace_until or win32gui.IsIconic(hwnd):
+                    return  # Still minimizing / minimized quietly in taskbar — do not interrupt!
+                # User restored/focused it! Pop from resting & immediately require unlock!
+                self._locked_resting_hwnds.pop(hwnd, None)
+                pend = self._pending.get(rest_sid)
+                trigger = False
+                if pend is None:
+                    pend = PendingLock(session_id=rest_sid, rule=rest_rule, was_resting=True)
+                    self._pending[rest_sid] = pend
+                    trigger = True
+                pend.hwnds.add(hwnd)
+                # Hide synchronously outside lock below
+                need_hide_resting = True
+            else:
+                need_hide_resting = False
+
             closing_until = self._closing_hwnds.get(hwnd)
             if closing_until:
                 if now < closing_until:
                     _hide_hwnd(hwnd)
                     return
                 self._closing_hwnds.pop(hwnd, None)
+
+        if need_hide_resting:
+            _hide_hwnd(hwnd)
+            if trigger:
+                self.store.log_event("blocked", rest_rule.kind, rest_rule.display_name, "restored_from_lock_all")
+                try:
+                    self.on_lock_required(rest_rule, rest_sid)
+                except Exception:
+                    self.resolve_cancel(rest_sid, reason="error")
+            return
 
         is_chrome_cls = _is_chrome_widget_hwnd(hwnd)
         if not _is_real_toplevel_window(hwnd, is_chrome=is_chrome_cls):
@@ -788,6 +896,10 @@ class AppLockGuard:
                     continue
                 sess["hwnds"] = alive_h
                 sess["pids"] = alive_p
+
+            for h in list(self._locked_resting_hwnds):
+                if not win32gui.IsWindow(h):
+                    self._locked_resting_hwnds.pop(h, None)
 
     def _scan_windows(self) -> None:
         with self._lock:

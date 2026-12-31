@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import threading
 from typing import Callable
 
@@ -14,6 +15,9 @@ ID_OPEN_DASHBOARD = 1001
 ID_LOCK_ALL = 1002
 ID_TOGGLE_GUARD = 1003
 ID_EXIT = 1004
+ID_HOTKEY_LOCK_ALL = 1
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
 
 
 class TrayIcon:
@@ -82,7 +86,7 @@ class TrayIcon:
         menu = win32gui.CreatePopupMenu()
         enabled = self.is_guard_enabled()
         win32gui.AppendMenu(menu, win32con.MF_STRING, ID_OPEN_DASHBOARD, "Open AppLock Dashboard...")
-        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_LOCK_ALL, "Lock All Open Sessions Now")
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_LOCK_ALL, "Lock All Open Now  (Ctrl+Alt+L)")
         win32gui.AppendMenu(
             menu,
             win32con.MF_STRING,
@@ -124,10 +128,18 @@ class TrayIcon:
             elif cmd == ID_EXIT:
                 threading.Thread(target=self.on_exit, daemon=True).start()
             return 0
+        elif msg == win32con.WM_HOTKEY:
+            if wparam == ID_HOTKEY_LOCK_ALL:
+                threading.Thread(target=self.on_lock_all, daemon=True).start()
+            return 0
         elif msg == win32con.WM_CLOSE:
             win32gui.DestroyWindow(hwnd)
             return 0
         elif msg == win32con.WM_DESTROY:
+            try:
+                ctypes.windll.user32.UnregisterHotKey(hwnd, ID_HOTKEY_LOCK_ALL)
+            except Exception:
+                pass
             try:
                 win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 1))
             except Exception:
@@ -160,5 +172,10 @@ class TrayIcon:
             f"{self.tooltip} ({'Active' if enabled else 'Paused'})"[:127],
         )
         win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+        try:
+            # Register global Ctrl+Alt+L hotkey for Lock All Open Now
+            ctypes.windll.user32.RegisterHotKey(self._hwnd, ID_HOTKEY_LOCK_ALL, MOD_CONTROL | MOD_ALT, ord("L"))
+        except Exception:
+            pass
         self._ready.set()
         win32gui.PumpMessages()

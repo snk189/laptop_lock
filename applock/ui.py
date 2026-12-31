@@ -42,6 +42,7 @@ from .ifeo import (
 from .shortcuts import (
     create_app_gate_shortcut,
     create_chrome_gate_shortcut,
+    create_control_shortcuts,
     is_taskbar_chrome_wrapped,
     patch_existing_app_shortcuts,
     patch_existing_chrome_shortcuts,
@@ -1387,7 +1388,7 @@ class DashboardWindow:
 
         right = tk.Frame(hdr, bg=SURFACE)
         right.pack(side="right", padx=16, pady=10)
-        _btn(right, "Lock All Open Now", self._do_lock_all, bg=WARNING, fg="#0b1120", hover="#d97706", bold=True).pack(side="left", padx=4)
+        _btn(right, "Lock All Open Now (Ctrl+Alt+L)", self._do_lock_all, bg=WARNING, fg="#0b1120", hover="#d97706", bold=True).pack(side="left", padx=4)
         self._toggle_btn = _btn(right, "Pause", self._do_toggle_guard, bg=SURFACE_ALT, hover="#283548")
         self._toggle_btn.pack(side="left", padx=4)
         _btn(right, "Quit Guard", self.on_exit_app, bg=DANGER, hover="#dc2626").pack(side="left", padx=(4, 0))
@@ -1570,8 +1571,9 @@ class DashboardWindow:
 
         brow2 = tk.Frame(scard, bg=SURFACE)
         brow2.pack(fill="x", padx=16, pady=(0, 12))
-        _btn(brow2, "Enable OS Kernel Pre-Launch Lock (IFEO - Admin)", self._enable_ifeo_all, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 8))
-        _btn(brow2, "Remove All OS Kernel Hooks", self._disable_ifeo_all, bg=DANGER, hover="#dc2626").pack(side="left")
+        _btn(brow2, "Enable OS Kernel Pre-Launch Lock (IFEO - Admin)", self._enable_ifeo_all, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 6))
+        _btn(brow2, "Remove OS Kernel Hooks", self._disable_ifeo_all, bg=DANGER, hover="#dc2626").pack(side="left", padx=(0, 6))
+        _btn(brow2, "Create Desktop Shortcuts", self._create_desktop_controls, bg=SURFACE_ALT, hover="#283548").pack(side="left")
 
         ncard = tk.Frame(container, bg="#172033", highlightthickness=1, highlightbackground=BORDER)
         ncard.pack(fill="x")
@@ -1890,6 +1892,14 @@ class DashboardWindow:
     def _restore_shortcuts(self) -> None:
         n = restore_all_patched_shortcuts(self.store)
         messagebox.showinfo("Shortcuts Restored", f"Restored {n} original shortcut(s).", parent=self.win)
+
+    def _create_desktop_controls(self) -> None:
+        dash_lnk, lock_lnk = create_control_shortcuts(self.app_entry)
+        messagebox.showinfo(
+            "Desktop Shortcuts Created",
+            f"Created:\n• {dash_lnk}\n• {lock_lnk}\n\nGlobal Hotkey: Ctrl+Alt+L also triggers Lock All Open Now.",
+            parent=self.win,
+        )
 
     def _enable_ifeo_all(self) -> None:
         exes = [

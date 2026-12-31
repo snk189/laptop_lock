@@ -8,6 +8,7 @@ real camera open latency + FaceEngine singleton, and live UI Enter-key submissio
 
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
 import sys
@@ -19,7 +20,9 @@ import unittest
 from pathlib import Path
 
 import psutil
+import win32con
 import win32gui
+import win32process
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -34,6 +37,7 @@ from applock.shortcuts import (
     _read_lnk,
     create_app_gate_shortcut,
     create_chrome_gate_shortcut,
+    create_control_shortcuts,
     restore_all_patched_shortcuts,
 )
 from applock.ui import LockPromptDialog, ResetPasswordDialog
@@ -135,7 +139,7 @@ class TestIntegrationPipeline(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isfile(CHARMAP_EXE), "charmap.exe missing")
     def test_02_lock_all_now_and_ipc_allow_ticket_pipeline(self) -> None:
-        """Verify IPC allow ticket skips prompt on pre-authorized launch, and Lock All Now re-locks it."""
+        """Verify IPC allow ticket, Lock All minimizes without killing bg process, and restoring prompts unlock."""
         norm = self.store.set_app_lock(CHARMAP_EXE, "Character Map", "CharmPW#1")
         sid = f"app:{norm}"
         prompts: list[str] = []
@@ -146,41 +150,82 @@ class TestIntegrationPipeline(unittest.TestCase):
             ev.set()
 
         guard = AppLockGuard(self.store, on_lock_required=on_lock)
-        srv = ipc_mod.IPCServer(self.store.ipc_secret, lambda p: (
-            (guard.grant_allow_ticket(p["kind"], p["key"], 15.0) or {"ok": True})
-            if p.get("cmd") == "allow" else {"ok": True}
-        ))
+
+        def ipc_handler(p):
+            cmd = p.get("cmd")
+            if cmd == "allow":
+                guard.grant_allow_ticket(p["kind"], p["key"], 15.0)
+                return {"ok": True}
+            if cmd == "lock_all":
+                guard.lock_all_now()
+                return {"ok": True}
+            return {"ok": True}
+
+        srv = ipc_mod.IPCServer(self.store.ipc_secret, ipc_handler)
         srv.start()
         guard.start()
         p = None
         try:
-            # Send authenticated allow ticket over IPC (simulating pre-launch gate)
+            # 1. Pre-authorized IPC allow ticket -> spawns without prompting
             resp = ipc_mod.send_ipc_command(self.store.ipc_secret, {"cmd": "allow", "kind": "app", "key": norm})
             self.assertEqual(resp, {"ok": True})
 
             p = subprocess.Popen([CHARMAP_EXE])
-            time.sleep(0.5)
-            # Should NOT have prompted because allow ticket was active!
+
+            def find_pid_hwnd() -> int:
+                found = []
+                def cb(h, _):
+                    if win32gui.IsWindowVisible(h) and not win32gui.GetWindow(h, win32con.GW_OWNER):
+                        try:
+                            _, wpid = win32process.GetWindowThreadProcessId(h)
+                            if wpid == p.pid:
+                                found.append(h)
+                        except Exception:
+                            pass
+                    return True
+                win32gui.EnumWindows(cb, None)
+                return found[0] if found else 0
+
+            self.assertTrue(_wait_until(lambda: find_pid_hwnd() != 0, timeout=3.0), "charmap window did not appear")
+            hwnd = find_pid_hwnd()
             self.assertEqual(prompts, [])
             self.assertTrue(guard.is_session_unlocked("app", CHARMAP_EXE))
 
-            # Now trigger Lock All Now -> MUST clear session, suspend running app, and fire prompt!
-            ev.clear()
-            relocked_count = guard.lock_all_now()
-            self.assertGreaterEqual(relocked_count, 1)
+            # 2. Trigger Lock All via IPC -> clears session & minimizes WITHOUT killing process or spamming prompt!
+            lock_resp = ipc_mod.send_ipc_command(self.store.ipc_secret, {"cmd": "lock_all"})
+            self.assertEqual(lock_resp, {"ok": True})
             self.assertFalse(guard.is_session_unlocked("app", CHARMAP_EXE))
-            self.assertTrue(ev.wait(timeout=2.0), "Lock All Now did not trigger re-lock prompt")
-            self.assertTrue(
-                _wait_until(lambda: psutil.Process(p.pid).status() == "stopped", timeout=1.5),
-                "Lock All Now did not re-suspend open app",
-            )
+            self.assertTrue(_wait_until(lambda: win32gui.IsIconic(hwnd), timeout=2.0), "Window was not minimized by Lock All")
+            time.sleep(0.75)
+            self.assertIsNone(p.poll(), "Lock All killed the background process!")
+            self.assertEqual(prompts, [], "Lock All spammed a prompt while minimized")
+
+            # 3. Restore window -> MUST immediately trigger lock prompt!
+            ev.clear()
+            ctypes.windll.user32.ShowWindowAsync(hwnd, win32con.SW_RESTORE)
+            self.assertTrue(ev.wait(timeout=2.0), "Restoring Lock-All window did not trigger prompt")
+
+            # 4. Cancel on a resting window -> re-minimizes WITHOUT killing background work!
             guard.resolve_cancel(sid, "cancelled")
-            self.assertTrue(_wait_until(lambda: not psutil.pid_exists(p.pid), timeout=2.5))
+            time.sleep(0.7)
+            self.assertIsNone(p.poll(), "Cancel on resting Lock-All window killed process")
+            self.assertTrue(win32gui.IsIconic(hwnd), "Cancel on resting window did not re-minimize it")
+
+            # 5. Restore again -> unlock -> becomes unlocked & visible
+            ev.clear()
+            ctypes.windll.user32.ShowWindowAsync(hwnd, win32con.SW_RESTORE)
+            self.assertTrue(ev.wait(timeout=2.0), "Second restore did not trigger prompt")
+            guard.resolve_unlock(sid, "password")
+            self.assertTrue(guard.is_session_unlocked("app", CHARMAP_EXE))
         finally:
             guard.stop()
             srv.stop()
             if p and p.poll() is None:
-                p.kill()
+                p.terminate()
+                try:
+                    p.wait(timeout=2.0)
+                except Exception:
+                    p.kill()
 
     def test_03_camera_open_latency_and_face_engine_singleton(self) -> None:
         """Verify FaceEngine singleton caches and camera opens quickly without multi-second hang."""
@@ -211,8 +256,15 @@ class TestIntegrationPipeline(unittest.TestCase):
         """Create and verify .lnk gate shortcuts and backup restoration in temp folder."""
         lnk_c = create_chrome_gate_shortcut(ROOT / "app_lock.py", "Profile 12", "RVCE", folder=self.td)
         lnk_a = create_app_gate_shortcut(ROOT / "app_lock.py", CHARMAP_EXE, "Charmap", folder=self.td)
+        dash_lnk, lock_lnk = create_control_shortcuts(ROOT / "app_lock.py", folder=self.td)
         self.assertTrue(lnk_c.is_file())
         self.assertTrue(lnk_a.is_file())
+        self.assertTrue(dash_lnk.is_file())
+        self.assertTrue(lock_lnk.is_file())
+
+        info_lock = _read_lnk(lock_lnk)
+        assert info_lock
+        self.assertIn("--lock-all", info_lock["arguments"])
 
         info_c = _read_lnk(lnk_c)
         info_a = _read_lnk(lnk_a)

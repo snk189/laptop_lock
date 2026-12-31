@@ -226,6 +226,32 @@ def patch_existing_app_shortcuts(store: ConfigStore, app_entry: Path) -> list[st
     return patched
 
 
+def create_control_shortcuts(app_entry: Path, folder: Optional[Path] = None) -> tuple[Path, Path]:
+    """Create Desktop shortcuts for AppLock Dashboard and Lock All Open Now (Ctrl+Alt+L)."""
+    out_dir = folder or _desktop_dir()
+    pw = _pythonw_exe()
+    dash_lnk = out_dir / "AppLock Guard.lnk"
+    lock_lnk = out_dir / "Lock All Open Now (AppLock).lnk"
+
+    _create_lnk(
+        lnk_path=dash_lnk,
+        target_exe=pw,
+        arguments=f'"{app_entry}"',
+        working_dir=str(app_entry.parent),
+        icon_location=r"%SystemRoot%\System32\shell32.dll,47",
+        description="Open AppLock Guard Dashboard",
+    )
+    _create_lnk(
+        lnk_path=lock_lnk,
+        target_exe=pw,
+        arguments=f'"{app_entry}" --lock-all',
+        working_dir=str(app_entry.parent),
+        icon_location=r"%SystemRoot%\System32\shell32.dll,44",
+        description="Lock All Open Protected Apps & Chrome Profiles (Ctrl+Alt+L)",
+    )
+    return dash_lnk, lock_lnk
+
+
 def restore_all_patched_shortcuts(store: ConfigStore) -> int:
     backups = store.get_shortcut_backups()
     restored = 0
