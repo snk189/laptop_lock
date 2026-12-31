@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import psutil
+import win32con
+import win32gui
 
 from .config_store import ConfigStore, normalize_exe_path
 from .face_auth import is_applock_using_camera
@@ -25,6 +27,9 @@ SYSTEM_CAMERA_EXEMPT_EXES = {
     "lockapp.exe",
     "searchhost.exe",
     "startmenuexperiencehost.exe",
+    "explorer.exe",
+    "sihost.exe",
+    "runtimebroker.exe",
 }
 SYSTEM_CAMERA_EXEMPT_UWP_PREFIXES = (
     "microsoft.bioenrollment",
@@ -41,6 +46,34 @@ BROWSER_EXE_BASES = {
     "opera.exe",
     "vivaldi.exe",
 }
+
+# Dedicated camera/webcam apps that ALWAYS open the webcam when running
+# (crucial on Windows 11 24H2 where ConsentStore uses PersistedInDatabase=1 instead of LastUsedTimeStop=0)
+DEDICATED_CAMERA_EXE_NAMES = {
+    "windowscamera.exe": "Windows Camera",
+    "obs64.exe": "OBS Studio",
+    "obs32.exe": "OBS Studio",
+    "screenrec.exe": "ScreenRec",
+    "manycam.exe": "ManyCam",
+    "droidcamapp.exe": "DroidCam",
+    "iriunwebcam.exe": "Iriun Webcam",
+    "epoccam.exe": "EpocCam",
+    "camo.exe": "Camo Studio",
+    "logitechcapture.exe": "Logitech Capture",
+    "youcam.exe": "YouCam",
+}
+
+# Processes that legitimately preload MediaFoundation/FrameServer DLLs while idle (no active stream)
+IDLE_DLL_PRELOAD_EXEMPT = BROWSER_EXE_BASES | SYSTEM_CAMERA_EXEMPT_EXES | {
+    "antigravity.exe",
+    "code.exe",
+    "msedgewebview2.exe",
+    "applicationframehost.exe",
+    "phoneexperiencehost.exe",
+    "lenovovantage-(smartinteractaddin).exe",
+}
+
+CAPTURE_DLL_PAIR = ("frameserverclient.dll", "mfsensorgroup.dll")
 
 _kernel32 = ctypes.windll.kernel32 if os.name == "nt" else None
 
@@ -86,13 +119,15 @@ def _friendly_camera_name(app_key: str, exe_path: str, is_packaged: bool) -> str
             pkg = pkg.split(".", 1)[1]
         return pkg or app_key
     stem = Path(exe_path).stem
+    base = Path(exe_path).name.lower()
+    if base in DEDICATED_CAMERA_EXE_NAMES:
+        return DEDICATED_CAMERA_EXE_NAMES[base]
     known = {
         "chrome": "Google Chrome",
         "msedge": "Microsoft Edge",
         "brave": "Brave Browser",
         "comet": "Perplexity Comet",
         "zoom": "Zoom",
-        "obs64": "OBS Studio",
         "teams": "Microsoft Teams",
         "ms-teams": "Microsoft Teams",
         "python": "Python Script",
@@ -154,6 +189,55 @@ def scan_active_webcam_consumers() -> list[tuple[str, str, str, bool]]:
     return active
 
 
+def scan_live_camera_processes(own_pid: int, check_dlls: bool = False) -> list[tuple[str, str, str, bool, set[int]]]:
+    """Detect running dedicated camera apps (and optionally unknown processes loading capture DLLs)."""
+    found_map: dict[str, tuple[str, str, bool, set[int]]] = {}
+    applock_cam_busy = is_applock_using_camera()
+
+    for proc in psutil.process_iter(["pid", "name", "exe"]):
+        pid = int(proc.info.get("pid") or 0)
+        if pid <= 4 or pid == own_pid:
+            continue
+        name = (proc.info.get("name") or "").lower()
+        exe = proc.info.get("exe") or ""
+        if not name or not exe:
+            continue
+        if name in SYSTEM_CAMERA_EXEMPT_EXES:
+            continue
+
+        if name in ("python.exe", "pythonw.exe"):
+            cmd = (_query_cmdline_fast(pid) or "").lower()
+            if "app_lock.py" in cmd or applock_cam_busy:
+                continue
+
+        is_dedicated = name in DEDICATED_CAMERA_EXE_NAMES
+        matched_dll = False
+        if not is_dedicated and check_dlls and name not in IDLE_DLL_PRELOAD_EXEMPT:
+            try:
+                loaded = {os.path.basename(m.path).lower() for m in proc.memory_maps()}
+                if all(d in loaded for d in CAPTURE_DLL_PAIR):
+                    matched_dll = True
+            except Exception:
+                pass
+
+        if not is_dedicated and not matched_dll:
+            continue
+
+        pfn = _get_process_package_family_name(pid)
+        if pfn:
+            app_key = pfn
+            is_pkg = True
+        else:
+            app_key = normalize_exe_path(exe)
+            is_pkg = False
+        label = DEDICATED_CAMERA_EXE_NAMES.get(name) or _friendly_camera_name(app_key, exe, is_pkg)
+        if app_key not in found_map:
+            found_map[app_key] = (label, exe, is_pkg, set())
+        found_map[app_key][3].add(pid)
+
+    return [(k, v[0], v[1], v[2], v[3]) for k, v in found_map.items()]
+
+
 def _find_pids_for_consumer(
     app_key: str,
     exe_path: str,
@@ -187,14 +271,36 @@ def _find_pids_for_consumer(
         all_pids.add(pid)
         if base_target in BROWSER_EXE_BASES:
             cmd = (_query_cmdline_fast(pid) or "").lower()
-            if "video_capture" in cmd or "audioservice" in cmd or "--type=utility" in cmd and "capture" in cmd:
+            if "video_capture" in cmd or "audioservice" in cmd or ("--type=utility" in cmd and "capture" in cmd):
                 capture_pids.add(pid)
 
     return all_pids, capture_pids
 
 
+def _close_uwp_camera_frame(title_hint: str) -> None:
+    """Close any ApplicationFrameWindow hosting the denied UWP Camera app."""
+    if os.name != "nt":
+        return
+    hint = title_hint.lower()
+
+    def _cb(hwnd: int, _: object) -> bool:
+        try:
+            if win32gui.IsWindowVisible(hwnd) and win32gui.GetClassName(hwnd) == "ApplicationFrameWindow":
+                t = (win32gui.GetWindowText(hwnd) or "").lower()
+                if "camera" in t or (hint and hint in t):
+                    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        pass
+
+
 class CameraPrivacyGuard:
-    """Watches Windows webcam consent activity and requires user permission for other apps."""
+    """Watches Windows webcam consent + live camera apps and requires user permission for other apps."""
 
     def __init__(
         self,
@@ -209,6 +315,7 @@ class CameraPrivacyGuard:
         self._lock = threading.RLock()
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._poll_count = 0
 
         # app_key -> last seen active monotonic timestamp (keeps session-allowed active until app exits camera)
         self._session_allowed: dict[str, float] = {}
@@ -254,8 +361,6 @@ class CameraPrivacyGuard:
             evt = self._pending.pop(app_key, None)
         if evt is None:
             return
-        # For browsers, kill ONLY video capture utility PIDs when found so open tabs stay alive;
-        # for standalone camera apps, kill all matching PIDs.
         kill_pids = evt.capture_pids if evt.capture_pids else evt.pids
         for pid in evt.suspended_pids:
             if pid not in kill_pids:
@@ -268,45 +373,59 @@ class CameraPrivacyGuard:
                 psutil.Process(pid).kill()
             except Exception:
                 pass
+        if evt.is_packaged:
+            _close_uwp_camera_frame(evt.display_name)
         self.store.log_event("camera_denied", "camera", evt.display_name, "blocked")
 
     def _is_exempt(self, app_key: str, exe_path: str, is_packaged: bool) -> bool:
-        if is_packaged:
+        if is_packaged and not exe_path.lower().endswith(".exe"):
             return app_key.startswith(SYSTEM_CAMERA_EXEMPT_UWP_PREFIXES)
+        if app_key.startswith(SYSTEM_CAMERA_EXEMPT_UWP_PREFIXES):
+            return True
         base = os.path.basename(exe_path).lower()
         if base in SYSTEM_CAMERA_EXEMPT_EXES:
             return True
         if base in ("python.exe", "pythonw.exe"):
-            # Ignore AppLock's own process or whenever AppLock Face ID is scanning
             if is_applock_using_camera():
                 return True
             pids, _ = _find_pids_for_consumer(app_key, exe_path, False, self._own_pid)
-            # Filter out sibling --watchdog / --ifeo-gate AppLock processes
-            non_applock = set()
-            for pid in pids:
-                cmd = (_query_cmdline_fast(pid) or "").lower()
-                if "app_lock.py" not in cmd:
-                    non_applock.add(pid)
+            non_applock = {
+                pid for pid in pids
+                if "app_lock.py" not in (_query_cmdline_fast(pid) or "").lower()
+            }
             return len(non_applock) == 0
         return False
 
     def _poll_once(self) -> None:
         if not self.is_guard_enabled() or not bool(self.store.get_setting("camera_privacy_guard", True)):
             return
-        consumers = scan_active_webcam_consumers()
+        self._poll_count += 1
+        check_dlls = (self._poll_count % 4 == 1)
+
+        candidates: dict[str, tuple[str, str, bool, set[int], set[int]]] = {}
+        for app_key, label, exe_path, is_pkg in scan_active_webcam_consumers():
+            pids, cap_pids = _find_pids_for_consumer(app_key, exe_path, is_pkg, self._own_pid)
+            if pids:
+                candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
+
+        for app_key, label, exe_path, is_pkg, pids in scan_live_camera_processes(self._own_pid, check_dlls=check_dlls):
+            if app_key not in candidates:
+                candidates[app_key] = (label, exe_path, is_pkg, pids, set())
+            else:
+                candidates[app_key][3].update(pids)
+
         now = time.monotonic()
-        active_keys = {c[0] for c in consumers}
+        active_keys = set(candidates.keys())
 
         with self._lock:
             for k in list(self._session_allowed):
                 if k in active_keys:
                     self._session_allowed[k] = now
                 elif now - self._session_allowed[k] > 3.5:
-                    # Wait 3.5s after camera stops before requiring fresh permission on next camera use
                     self._session_allowed.pop(k, None)
 
         to_prompt: list[CameraAccessEvent] = []
-        for app_key, display_name, exe_path, is_packaged in consumers:
+        for app_key, (display_name, exe_path, is_packaged, pids, cap_pids) in candidates.items():
             if self._is_exempt(app_key, exe_path, is_packaged):
                 continue
             if self.store.is_camera_trusted(app_key):
@@ -315,7 +434,6 @@ class CameraPrivacyGuard:
                 if app_key in self._session_allowed or app_key in self._pending:
                     continue
 
-            pids, cap_pids = _find_pids_for_consumer(app_key, exe_path, is_packaged, self._own_pid)
             if not is_packaged and os.path.basename(exe_path).lower() in ("python.exe", "pythonw.exe"):
                 pids = {
                     p for p in pids

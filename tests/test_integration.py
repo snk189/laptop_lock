@@ -653,12 +653,20 @@ class TestIntegrationPipeline(unittest.TestCase):
 
     def test_14_camera_privacy_guard_allow_trust_deny_and_exemptions(self) -> None:
         """Verify CameraPrivacyGuard detects external webcam users, exempts AppLock/system, and handles Allow/Trust/Deny."""
-        from applock.camera_guard import CameraAccessEvent, CameraPrivacyGuard, scan_active_webcam_consumers
+        from applock.camera_guard import (
+            DEDICATED_CAMERA_EXE_NAMES,
+            CameraAccessEvent,
+            CameraPrivacyGuard,
+            scan_active_webcam_consumers,
+            scan_live_camera_processes,
+        )
         from applock.ui import CameraPermissionDialog
 
-        # Registry webcam ConsentStore scanner must run cleanly without error
+        # Registry webcam ConsentStore & live camera process scanners must run cleanly
         active_now = scan_active_webcam_consumers()
         self.assertIsInstance(active_now, list)
+        self.assertIn("windowscamera.exe", DEDICATED_CAMERA_EXE_NAMES)
+        self.assertIsInstance(scan_live_camera_processes(os.getpid(), check_dlls=True), list)
 
         events: list[CameraAccessEvent] = []
         cg = CameraPrivacyGuard(
@@ -666,9 +674,10 @@ class TestIntegrationPipeline(unittest.TestCase):
             is_guard_enabled=lambda: True,
             on_permission_required=lambda evt: events.append(evt),
         )
-        # System & AppLock processes must remain exempt
+        # System & AppLock processes must remain exempt, while Windows Camera must NOT be exempt
         self.assertTrue(cg._is_exempt("microsoft.bioenrollment_cw5n1h2txyewy", "microsoft.bioenrollment_cw5n1h2txyewy", True))
         self.assertTrue(cg._is_exempt(r"c:\windows\system32\svchost.exe", r"C:\Windows\System32\svchost.exe", False))
+        self.assertFalse(cg._is_exempt("microsoft.windowscamera_8wekyb3d8bbwe", r"C:\Program Files\WindowsApps\Microsoft.WindowsCamera\WindowsCamera.exe", True))
         self.assertFalse(cg._is_exempt(r"c:\program files\zoom\zoom.exe", r"C:\Program Files\Zoom\Zoom.exe", False))
 
         # Test Allow Session + Trust Always + Clear Trusted Apps
