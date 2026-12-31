@@ -53,7 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "relock_on_minimize": False,
         "start_with_windows": False,
         "guard_enabled": True,
-        "strict_background_guard": False,  # False = lock via shortcuts & Lock All only; True = also block direct opens/switches
+        "strict_background_guard": True,  # True = lock when opening/reopening after exit; False = shortcuts & Lock All only
         "max_failed_attempts": 5,
         "lock_all_hotkey": "Ctrl+Alt+L",
     },

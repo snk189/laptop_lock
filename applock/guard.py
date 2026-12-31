@@ -306,6 +306,8 @@ class AppLockGuard:
 
         # Pre-authorized tickets (session_id -> expiry monotonic timestamp)
         self._allow_tickets: dict[str, float] = {}
+        # Grace window after resolve_unlock while ShowWindowAsync completes (session_id -> expiry)
+        self._show_grace: dict[str, float] = {}
         # Currently blocked & awaiting unlock (session_id -> PendingLock)
         self._pending: dict[str, PendingLock] = {}
         # Windows minimized by "Lock All Open Now": sit quietly until user restores/focuses them
@@ -500,12 +502,14 @@ class AppLockGuard:
                 if hwnds:
                     self._unlocked_chrome[session_id] = hwnds
                     self._allow_tickets.pop(session_id, None)
+                    self._show_grace[session_id] = time.monotonic() + 1.0
                 else:
                     # Launcher PID only — short one-shot ticket until window appears
                     self._allow_tickets[session_id] = time.monotonic() + 8.0
             else:
                 self._unlocked_apps[session_id] = {"hwnds": hwnds, "pids": all_pids}
                 self._allow_tickets.pop(session_id, None)
+                self._show_grace[session_id] = time.monotonic() + 1.0
 
         for pid in susp_pids:
             _resume_pid(pid)
@@ -917,25 +921,40 @@ class AppLockGuard:
 
     def _prune_sessions(self) -> None:
         relock_on_min = bool(self.store.get_setting("relock_on_minimize", False))
+        now = time.monotonic()
         with self._lock:
             for sid, hwnds in list(self._unlocked_chrome.items()):
-                # Chrome often keeps invisible/closed HWNDs alive; require IsWindowVisible!
-                alive = {h for h in hwnds if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h)}
+                in_grace = now < self._show_grace.get(sid, 0.0)
+                if not in_grace:
+                    self._show_grace.pop(sid, None)
+                # While in ShowWindowAsync grace, keep existing handles (IsWindow); after grace require IsWindowVisible!
+                alive = {
+                    h for h in hwnds
+                    if win32gui.IsWindow(h) and (in_grace or win32gui.IsWindowVisible(h))
+                }
                 if not alive:
                     self._unlocked_chrome.pop(sid, None)
+                    self._show_grace.pop(sid, None)
                     continue
-                if relock_on_min and all(win32gui.IsIconic(h) for h in alive):
+                if relock_on_min and not in_grace and all(win32gui.IsIconic(h) for h in alive):
                     self._unlocked_chrome.pop(sid, None)
                     continue
                 self._unlocked_chrome[sid] = alive
 
             for sid, sess in list(self._unlocked_apps.items()):
-                alive_h = {h for h in sess["hwnds"] if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h)}
+                in_grace = now < self._show_grace.get(sid, 0.0)
+                if not in_grace:
+                    self._show_grace.pop(sid, None)
+                alive_h = {
+                    h for h in sess["hwnds"]
+                    if win32gui.IsWindow(h) and (in_grace or win32gui.IsWindowVisible(h))
+                }
                 alive_p = {p for p in sess["pids"] if psutil.pid_exists(p)}
                 if not alive_p and not alive_h:
                     self._unlocked_apps.pop(sid, None)
+                    self._show_grace.pop(sid, None)
                     continue
-                if relock_on_min and alive_h and all(win32gui.IsIconic(h) for h in alive_h):
+                if relock_on_min and not in_grace and alive_h and all(win32gui.IsIconic(h) for h in alive_h):
                     self._unlocked_apps.pop(sid, None)
                     continue
                 sess["hwnds"] = alive_h

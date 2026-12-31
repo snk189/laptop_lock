@@ -392,9 +392,8 @@ class TestIntegrationPipeline(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isfile(CHARMAP_EXE), "charmap.exe missing")
     def test_08_shortcut_only_default_mode_does_not_interrupt_direct_reopen(self) -> None:
-        """In default Shortcut-Only mode (strict_background_guard=False), normal opens do NOT prompt,
-        while Lock All Now DOES minimize & require unlock on restore."""
-        self.assertFalse(bool(self.store.get_setting("strict_background_guard")))
+        """When strict_background_guard=False, normal opens do NOT prompt, while Lock All Now DOES."""
+        self.store.update_settings({"strict_background_guard": False})
         self.store.set_app_lock(CHARMAP_EXE, "Character Map", "CharmPW#1")
         prompts: list[str] = []
         ev = threading.Event()
@@ -437,6 +436,31 @@ class TestIntegrationPipeline(unittest.TestCase):
                     p.wait(timeout=2.0)
                 except Exception:
                     p.kill()
+
+    def test_09_resolve_unlock_show_grace_prevents_triple_lock_loop(self) -> None:
+        """Verify _prune_sessions keeps a live hidden HWND during 1s ShowWindowAsync grace,
+        and prunes immediately once the HWND is actually destroyed/closed."""
+        from applock.guard import PendingLock
+        self.store.set_chrome_lock("Default", "Personal", "PersPW#1")
+        rule = self.store.get_chrome_rule("Default")
+        assert rule
+        guard = AppLockGuard(self.store, on_lock_required=lambda _r, _s: None)
+        sid = "chrome:Default"
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            real_hwnd = int(root.winfo_id())
+            guard._pending[sid] = PendingLock(session_id=sid, rule=rule, hwnds={real_hwnd})
+            guard.resolve_unlock(sid, "face_id")
+            root.withdraw()  # Simulate ShowWindowAsync(SW_SHOW) not yet visible
+            guard._prune_sessions()
+            # Must stay unlocked during 1s grace while window exists!
+            self.assertTrue(guard.is_session_unlocked("chrome", "Default"))
+        finally:
+            root.destroy()
+        # Once window is actually destroyed, _prune_sessions must immediately clear session!
+        guard._prune_sessions()
+        self.assertFalse(guard.is_session_unlocked("chrome", "Default"))
 
 
 if __name__ == "__main__":
