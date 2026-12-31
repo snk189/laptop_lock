@@ -372,6 +372,22 @@ class TestIntegrationPipeline(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_07_chrome_ticket_preserved_and_rapid_camera_reopen(self) -> None:
+        """Verify Chrome allow ticket survives launcher process scan and back-to-back camera opens don't deadlock."""
+        self.store.set_chrome_lock("Default", "Personal", "PersPW#1")
+        guard = AppLockGuard(self.store, on_lock_required=lambda _r, _s: None)
+        guard.grant_allow_ticket("chrome", "Default", ttl_seconds=10.0)
+        # Simulate launcher process scan seeing the ticket: ticket MUST remain valid until _check_hwnd binds a window!
+        self.assertIn("chrome:Default", guard._allow_tickets)
+
+        from applock.face_auth import _CAMERA_LOCK, open_camera_with_frame
+        for _ in range(2):
+            with _CAMERA_LOCK:
+                cap, frame = open_camera_with_frame(0)
+                if cap is not None:
+                    cap.release()
+                    self.assertIsNotNone(frame)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

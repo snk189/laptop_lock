@@ -167,13 +167,10 @@ def patch_existing_chrome_shortcuts(store: ConfigStore, app_entry: Path) -> list
                 continue
 
             pdir = parse_profile_dir_from_command(info["arguments"])
-            if pdir:
-                if pdir not in locked_dirs:
-                    continue
-                new_args = f'"{app_entry}" --launch-chrome "{pdir}"'
-            else:
-                # Generic Chrome shortcut (e.g. Taskbar Google Chrome.lnk): show profile picker gate BEFORE Chrome launches!
-                new_args = f'"{app_entry}" --launch-chrome-picker'
+            if not pdir or pdir not in locked_dirs:
+                # Leave generic Chrome.lnk unwrapped so Chrome's own normal window / native profile picker opens!
+                continue
+            new_args = f'"{app_entry}" --launch-chrome "{pdir}"'
 
             store.save_shortcut_backup(lnk_str, info)
             icon = info["icon"] or (f"{chrome_exe},0" if chrome_exe else "")

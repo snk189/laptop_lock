@@ -25,6 +25,7 @@ from .config_store import (
     normalize_exe_path,
 )
 from .face_auth import (
+    _CAMERA_LOCK,
     FaceEngine,
     LivenessTracker,
     get_face_engine,
@@ -700,59 +701,61 @@ class LockPromptDialog:
         t_eng = threading.Thread(target=_load_eng, daemon=True)
         t_eng.start()
 
-        cap, first_frame = open_camera_with_frame(cam_idx)
-        if cap is None:
-            for alt in range(3):
-                if alt == cam_idx:
-                    continue
-                cap, first_frame = open_camera_with_frame(alt)
-                if cap is not None:
-                    break
-        if cap is None:
-            self._push_cam(("error", "Could not access camera. Check permissions or use password."))
-            return
-
-        # Show first frame immediately before waiting on embedding if needed
-        if first_frame is not None:
-            self._push_cam(("frame", first_frame, None, "Scanning face...", 0.0, False))
-
-        t_eng.join(timeout=5.0)
-        if engine_err or not engine_holder:
-            cap.release()
-            self._push_cam(("error", engine_err[0] if engine_err else "Face engine load failed"))
-            return
-        engine = engine_holder[0]
-
-        tracker = LivenessTracker(mode=live_mode)
-        start = time.monotonic()
-        pending_frame = first_frame
-        try:
-            while not self._cam_stop.is_set() and (time.monotonic() - start) < 35.0:
-                if pending_frame is not None:
-                    frame = pending_frame
-                    pending_frame = None
-                else:
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
-                        time.sleep(0.02)
+        with _CAMERA_LOCK:
+            if self._cam_stop.is_set():
+                return
+            cap, first_frame = open_camera_with_frame(cam_idx)
+            if cap is None:
+                for alt in range(3):
+                    if alt == cam_idx:
                         continue
-                obs = engine.observe(frame, compute_embedding=True)
-                is_match, sim = (False, 0.0)
-                if obs.detected and obs.embedding is not None:
-                    is_match, sim = engine.match_embeddings(obs.embedding, gallery, threshold=threshold)
-                verified, msg = tracker.update(frame, obs, is_match)
-                self._push_cam(("frame", frame, obs, msg, sim, is_match))
-                if verified:
-                    self._push_cam(("verified",))
-                    return
-                time.sleep(0.015)
-            if not self._cam_stop.is_set():
-                self._push_cam(("timeout", "Camera scan timed out. Try again or enter password."))
-        finally:
-            try:
+                    cap, first_frame = open_camera_with_frame(alt)
+                    if cap is not None:
+                        break
+            if cap is None:
+                self._push_cam(("error", "Could not access camera. Check permissions or use password."))
+                return
+
+            if first_frame is not None:
+                self._push_cam(("frame", first_frame, None, "Scanning face...", 0.0, False))
+
+            t_eng.join(timeout=5.0)
+            if engine_err or not engine_holder:
                 cap.release()
-            except Exception:
-                pass
+                self._push_cam(("error", engine_err[0] if engine_err else "Face engine load failed"))
+                return
+            engine = engine_holder[0]
+
+            tracker = LivenessTracker(mode=live_mode)
+            start = time.monotonic()
+            pending_frame = first_frame
+            try:
+                while not self._cam_stop.is_set() and (time.monotonic() - start) < 35.0:
+                    if pending_frame is not None:
+                        frame = pending_frame
+                        pending_frame = None
+                    else:
+                        ok, frame = cap.read()
+                        if not ok or frame is None:
+                            time.sleep(0.02)
+                            continue
+                    obs = engine.observe(frame, compute_embedding=True)
+                    is_match, sim = (False, 0.0)
+                    if obs.detected and obs.embedding is not None:
+                        is_match, sim = engine.match_embeddings(obs.embedding, gallery, threshold=threshold)
+                    verified, msg = tracker.update(frame, obs, is_match)
+                    self._push_cam(("frame", frame, obs, msg, sim, is_match))
+                    if verified:
+                        self._push_cam(("verified",))
+                        return
+                    time.sleep(0.015)
+                if not self._cam_stop.is_set():
+                    self._push_cam(("timeout", "Camera scan timed out. Try again or enter password."))
+            finally:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
 
     def _push_cam(self, item: tuple) -> None:
         try:

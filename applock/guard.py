@@ -28,7 +28,6 @@ import win32process
 
 from .chrome_utils import (
     get_chrome_profile_for_hwnd,
-    get_last_used_chrome_profile,
     parse_profile_dir_from_command,
 )
 from .config_store import ConfigStore, LockRule, normalize_exe_path
@@ -567,11 +566,11 @@ class AppLockGuard:
             for pid in pids:
                 self._kill_pid_fast(pid)
         else:
-            # Close any Chrome windows for this locked profile AND kill any suspended launcher-only Chrome PIDs
             for pid in susp:
                 self._kill_pid_fast(pid)
             for hwnd in hwnds:
                 if win32gui.IsWindow(hwnd):
+                    _cloak_hwnd(hwnd, False)
                     try:
                         win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
                     except Exception:
@@ -663,11 +662,11 @@ class AppLockGuard:
                             cmd = _query_cmdline_fast(pid) or ""
                             if "--type=" not in cmd.lower():
                                 seen_chrome_pids.add(pid)
-                                pdir = parse_profile_dir_from_command(cmd) or get_last_used_chrome_profile()
+                                # ONLY intercept launcher processes explicitly targeting a profile (never block normal Chrome picker!)
+                                pdir = parse_profile_dir_from_command(cmd)
                                 if pdir and pdir in chrome_rules:
                                     chrome_launches.append((pid, chrome_rules[pdir]))
                                 else:
-                                    # Not targeting a locked profile -> remember as known browser pid
                                     with self._lock:
                                         self._known_chrome_browser_pids.add(pid)
                         else:
@@ -740,7 +739,7 @@ class AppLockGuard:
 
                 ticket_exp = self._allow_tickets.get(sid, 0.0)
                 if ticket_exp > now:
-                    self._allow_tickets.pop(sid, None)
+                    # Keep ticket alive until _check_hwnd binds the actual Chrome window (launcher PID has no HWND!)
                     self._known_chrome_browser_pids.add(pid)
                     continue
                 elif ticket_exp > 0.0:
@@ -965,6 +964,11 @@ class AppLockGuard:
         self._prune_sessions()
 
     def _poll_loop(self) -> None:
+        if os.name == "nt":
+            try:
+                ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+            except Exception:
+                pass
         while self._running:
             try:
                 if self.is_enabled:
@@ -975,6 +979,11 @@ class AppLockGuard:
             time.sleep(interval_ms / 1000.0)
 
     def _hook_loop(self) -> None:
+        if os.name == "nt":
+            try:
+                ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+            except Exception:
+                pass
         self._hook_thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
         user32 = ctypes.windll.user32
 

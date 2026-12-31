@@ -48,6 +48,9 @@ def _normalize_frame_bgr(frame: np.ndarray) -> np.ndarray:
     return frame
 
 
+_CAMERA_LOCK = threading.Lock()
+
+
 def open_camera_with_frame(index: int = 0) -> tuple[Optional[cv2.VideoCapture], Optional[np.ndarray]]:
     """Open camera as fast as possible (MSMF MJPG -> MSMF -> DSHOW) and return (cap, first_frame)."""
     attempts = (
