@@ -414,12 +414,20 @@ class CameraPrivacyGuard:
         for pid in evt.suspended_pids:
             if pid not in kill_pids:
                 _resume_pid(pid)
+        killed_procs = []
         for pid in kill_pids:
             if pid <= 4 or pid == self._own_pid:
                 continue
             try:
                 _resume_pid(pid)
-                psutil.Process(pid).kill()
+                p = psutil.Process(pid)
+                p.kill()
+                killed_procs.append(p)
+            except Exception:
+                pass
+        if killed_procs:
+            try:
+                psutil.wait_procs(killed_procs, timeout=0.4)
             except Exception:
                 pass
 

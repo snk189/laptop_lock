@@ -731,12 +731,12 @@ class LockPromptDialog:
         self._err_label.pack(pady=(0, 4))
 
         _bind_submit(self.win, self._try_password, (self._pw_entry,))
+        if self.face_available and auto_start_camera:
+            self._start_camera()
         _autosize_and_center(self.win, 450, 320)
 
         # Bring to front & focus entry cleanly (no repeated focus-steal timer loops)
         self.win.after(20, self._focus_prompt)
-        if self.face_available and auto_start_camera:
-            self._start_camera()
         self.win.after(30, self._poll_camera_queue)
         self.win.after(250, self._refresh_cooldown)
 
@@ -1720,24 +1720,24 @@ class CameraPermissionDialog:
         self._cam_label = None
         self._cam_status = None
         if self._face_ok:
-            cam_box = tk.Frame(self._auth_frame, bg="#0b1120", highlightthickness=1, highlightbackground=BORDER)
-            cam_box.pack(fill="x", padx=16, pady=(12, 8))
+            cam_box = tk.Frame(self._auth_frame, bg="#0a0e17", width=320, height=190, highlightthickness=1, highlightbackground=BORDER)
+            cam_box.pack(pady=(12, 6))
+            cam_box.pack_propagate(False)
             self._cam_label = tk.Label(
                 cam_box,
-                text="Camera Face ID ready",
-                bg="#0b1120",
+                text="Opening Camera Face ID...",
+                bg="#0a0e17",
                 fg=TEXT_MUTED,
                 font=(FONT, 9),
-                width=36,
-                height=8,
+                justify="center",
             )
-            self._cam_label.pack(pady=(6, 2))
+            self._cam_label.pack(fill="both", expand=True)
             self._cam_status = tk.Label(
-                cam_box,
+                self._auth_frame,
                 text="Verifying owner with Face ID..." if bool(self.store.get_setting("auto_start_camera", True)) else "Enter Master Password to unlock options",
-                bg="#0b1120",
+                bg=SURFACE,
                 fg=TEXT_MUTED,
-                font=(FONT, 8),
+                font=(FONT, 9),
             )
             self._cam_status.pack(pady=(0, 6))
 
@@ -1791,13 +1791,13 @@ class CameraPermissionDialog:
         self._deny_always_btn.pack(side="right")
 
         self.win.protocol("WM_DELETE_WINDOW", lambda: self._choose("deny"))
-        _autosize_and_center(self.win, 530, 420 if self._face_ok else 300)
-        self.win.after(30, lambda: _force_foreground_focus(self.win, self._pw_entry))
         if auto_start_camera is None:
             auto_start_camera = bool(self.store.get_setting("auto_start_camera", True))
         if self._face_ok and auto_start_camera:
             self._start_camera()
-        self.win.after(40, self._poll_cam)
+        _autosize_and_center(self.win, 530, 500 if self._face_ok else 310)
+        self.win.after(30, lambda: _force_foreground_focus(self.win, self._pw_entry))
+        self.win.after(35, self._poll_cam)
         self.win.grab_set()
         parent.wait_window(self.win)
 
@@ -1889,7 +1889,7 @@ class CameraPermissionDialog:
                 kind = item[0]
                 if kind == "frame" and self._cam_label is not None:
                     _, fr, obs, msg = item
-                    photo = _draw_frame_to_photo(fr, obs, 260, 145)
+                    photo = _draw_frame_to_photo(fr, obs, 320, 190)
                     self._photo_ref = photo
                     self._cam_label.config(image=photo, text="")
                     if self._cam_status:
