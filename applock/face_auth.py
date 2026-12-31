@@ -90,6 +90,11 @@ def frame_quality_score(frame: np.ndarray, obs: Optional["FaceObservation"] = No
 _CAMERA_LOCK = threading.Lock()
 
 
+def is_applock_using_camera() -> bool:
+    """Return True while AppLock Face ID / enrollment holds the local webcam."""
+    return _CAMERA_LOCK.locked()
+
+
 def open_camera_with_frame(index: int = 0) -> tuple[Optional[cv2.VideoCapture], Optional[np.ndarray]]:
     """Open camera as fast as possible (MSMF MJPG -> MSMF -> DSHOW) and return (cap, first_frame)."""
     attempts = (

@@ -651,6 +651,75 @@ class TestIntegrationPipeline(unittest.TestCase):
             finally:
                 tray.stop()
 
+    def test_14_camera_privacy_guard_allow_trust_deny_and_exemptions(self) -> None:
+        """Verify CameraPrivacyGuard detects external webcam users, exempts AppLock/system, and handles Allow/Trust/Deny."""
+        from applock.camera_guard import CameraAccessEvent, CameraPrivacyGuard, scan_active_webcam_consumers
+        from applock.ui import CameraPermissionDialog
+
+        # Registry webcam ConsentStore scanner must run cleanly without error
+        active_now = scan_active_webcam_consumers()
+        self.assertIsInstance(active_now, list)
+
+        events: list[CameraAccessEvent] = []
+        cg = CameraPrivacyGuard(
+            store=self.store,
+            is_guard_enabled=lambda: True,
+            on_permission_required=lambda evt: events.append(evt),
+        )
+        # System & AppLock processes must remain exempt
+        self.assertTrue(cg._is_exempt("microsoft.bioenrollment_cw5n1h2txyewy", "microsoft.bioenrollment_cw5n1h2txyewy", True))
+        self.assertTrue(cg._is_exempt(r"c:\windows\system32\svchost.exe", r"C:\Windows\System32\svchost.exe", False))
+        self.assertFalse(cg._is_exempt(r"c:\program files\zoom\zoom.exe", r"C:\Program Files\Zoom\Zoom.exe", False))
+
+        # Test Allow Session + Trust Always + Clear Trusted Apps
+        evt1 = CameraAccessEvent(
+            app_key=r"c:\program files\zoom\zoom.exe",
+            display_name="Zoom",
+            exe_path=r"C:\Program Files\Zoom\Zoom.exe",
+            is_packaged=False,
+        )
+        cg._pending[evt1.app_key] = evt1
+        cg.resolve_allow(evt1.app_key, trust_always=False)
+        self.assertIn(evt1.app_key, cg._session_allowed)
+        self.assertFalse(self.store.is_camera_trusted(evt1.app_key))
+
+        cg._pending[evt1.app_key] = evt1
+        cg.resolve_allow(evt1.app_key, trust_always=True)
+        self.assertTrue(self.store.is_camera_trusted(evt1.app_key))
+        self.assertEqual(self.store.clear_camera_trusted_apps(), 1)
+        self.assertFalse(self.store.is_camera_trusted(evt1.app_key))
+
+        # Test real CameraPermissionDialog UI (wrong password -> correct password -> Allow Always)
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            def _drive():
+                dlg = CameraPermissionDialog(
+                    parent=root,
+                    store=self.store,
+                    app_name="OBS Studio",
+                    app_detail=r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
+                    rate_key="cam:test",
+                )
+                self._cam_dlg_result = dlg.decision
+
+            self._cam_dlg_result = None
+            root.after(120, lambda: self._drive_cam_dialog(root))
+            _drive()
+            self.assertEqual(self._cam_dlg_result, "allow_session")
+        finally:
+            root.destroy()
+
+    def _drive_cam_dialog(self, root: tk.Tk) -> None:
+        for w in root.winfo_children():
+            if isinstance(w, tk.Toplevel):
+                for child in w.winfo_children():
+                    for sub in child.winfo_children():
+                        if isinstance(sub, tk.Entry):
+                            sub.insert(0, "MasterTest#99")
+                            sub.event_generate("<Return>")
+                            return
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

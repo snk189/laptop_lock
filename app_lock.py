@@ -235,6 +235,7 @@ class AppLockController:
 
     def __init__(self, store: ConfigStore, open_dashboard_on_start: bool = True):
         import tkinter as tk
+        from applock.camera_guard import CameraPrivacyGuard
         from applock.guard import AppLockGuard
         from applock.tray import TrayIcon
         from applock.ui import enable_dpi_awareness
@@ -258,6 +259,11 @@ class AppLockController:
         self.root.title(APP_NAME)
 
         self.guard = AppLockGuard(store=self.store, on_lock_required=self._on_lock_required)
+        self.camera_guard = CameraPrivacyGuard(
+            store=self.store,
+            is_guard_enabled=lambda: self.guard.is_enabled,
+            on_permission_required=lambda evt: self._ui_queue.put(("camera_perm", evt)),
+        )
         self.ipc = IPCServer(secret=self.store.ipc_secret, handler=self._handle_ipc)
         self.tray = TrayIcon(
             tooltip=APP_NAME,
@@ -410,6 +416,7 @@ class AppLockController:
     def _set_guard_enabled(self, enabled: bool) -> None:
         self.guard.set_enabled(enabled)
         if not enabled:
+            self.camera_guard.release_all()
             self._prompt_queue.clear()
             self._queued_sids.clear()
             if self._active_prompt_dlg is not None:
@@ -469,6 +476,7 @@ class AppLockController:
             except Exception:
                 pass
         self.guard.stop()
+        self.camera_guard.stop()
         self.ipc.stop()
         self.tray.stop()
         try:
@@ -491,6 +499,7 @@ class AppLockController:
             except Exception:
                 pass
         self.guard.stop()
+        self.camera_guard.stop()
         self.ipc.stop()
         self.tray.stop()
         if _SINGLETON_MUTEX_HANDLE:
@@ -688,6 +697,26 @@ class AppLockController:
         if self._dashboard and self._dashboard.win.winfo_exists():
             self._dashboard.refresh_all()
 
+    def _handle_camera_permission(self, evt) -> None:
+        from applock.ui import CameraPermissionDialog
+
+        detail = f"Executable / Package: {evt.exe_path}"
+        dlg = CameraPermissionDialog(
+            parent=self.root,
+            store=self.store,
+            app_name=evt.display_name,
+            app_detail=detail,
+            rate_key=f"cam:{evt.app_key}",
+        )
+        if dlg.decision == "allow_always":
+            self.camera_guard.resolve_allow(evt.app_key, trust_always=True)
+        elif dlg.decision == "allow_session":
+            self.camera_guard.resolve_allow(evt.app_key, trust_always=False)
+        else:
+            self.camera_guard.resolve_deny(evt.app_key)
+        if self._dashboard and self._dashboard.win.winfo_exists():
+            self._dashboard.refresh_all()
+
     def _process_queue(self) -> None:
         if self._exiting:
             return
@@ -709,6 +738,8 @@ class AppLockController:
                     self._warm_launch_gate("app", item[1])
                 elif kind == "ifeo_gate":
                     self._warm_ifeo_gate(item[1], item[2])
+                elif kind == "camera_perm":
+                    self.root.after(5, lambda e=item[1]: self._handle_camera_permission(e))
                 elif kind == "notify_intruders_balloon":
                     cnt = self.store.count_unseen_intruders()
                     if cnt > 0:
@@ -765,6 +796,7 @@ class AppLockController:
             self.store.update_settings({"guard_enabled": True})
         self.ipc.start()
         self.guard.start()
+        self.camera_guard.start()
         self.tray.start()
 
         threading.Thread(

@@ -1647,6 +1647,119 @@ class ChromeProfileGateDialog:
         self.win.destroy()
 
 
+class CameraPermissionDialog:
+    """Modal prompt shown whenever a non-AppLock app tries to access the local webcam."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        store: ConfigStore,
+        app_name: str,
+        app_detail: str,
+        rate_key: str = "camera_perm",
+    ):
+        self.store = store
+        self.rate_key = rate_key
+        self.decision: str = "deny"  # "deny" | "allow_session" | "allow_always"
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("AppLock Guard — Camera Permission Request")
+        self.win.configure(bg=BG)
+        self.win.attributes("-topmost", True)
+        self.win.resizable(False, False)
+
+        hdr = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=WARNING)
+        hdr.pack(fill="x", padx=18, pady=(18, 10))
+        tk.Label(
+            hdr,
+            text="Camera Access Request",
+            bg=SURFACE,
+            fg=WARNING,
+            font=(FONT, 14, "bold"),
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        tk.Label(
+            hdr,
+            text=f"'{app_name}' is trying to access your camera.",
+            bg=SURFACE,
+            fg=TEXT,
+            font=(FONT, 10, "bold"),
+        ).pack(anchor="w", padx=16)
+        tk.Label(
+            hdr,
+            text=app_detail,
+            bg=SURFACE,
+            fg=TEXT_MUTED,
+            font=(FONT, 8),
+            wraplength=460,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(2, 12))
+
+        body = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
+        body.pack(fill="x", padx=18, pady=(0, 12))
+        tk.Label(
+            body,
+            text="Enter your AppLock Master Password to Allow, or click Deny to cut camera access immediately:",
+            bg=SURFACE,
+            fg=TEXT_MUTED,
+            font=(FONT, 9),
+            wraplength=460,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(12, 6))
+
+        self._pw_entry = _entry(body, show="•", width=36)
+        self._pw_entry.pack(fill="x", padx=16, pady=(0, 6), ipady=7)
+        self._pw_entry.bind("<Return>", lambda _e: self._try_allow(trust_always=False))
+
+        self._err = tk.Label(body, text="", bg=SURFACE, fg=DANGER, font=(FONT, 9))
+        self._err.pack(anchor="w", padx=16, pady=(0, 10))
+
+        btns = tk.Frame(self.win, bg=BG)
+        btns.pack(fill="x", padx=18, pady=(0, 18))
+        _btn(btns, "Deny & Block Camera", self._deny, bg=DANGER, hover="#dc2626", bold=True).pack(side="right")
+        _btn(btns, "Trust Always", lambda: self._try_allow(trust_always=True), bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
+        _btn(btns, "Allow (This Session)", lambda: self._try_allow(trust_always=False), bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left")
+
+        self.win.protocol("WM_DELETE_WINDOW", self._deny)
+        _autosize_and_center(self.win, 520, 310)
+        self.win.after(30, lambda: _force_foreground_focus(self.win, self._pw_entry))
+        self.win.grab_set()
+        parent.wait_window(self.win)
+
+    def _try_allow(self, trust_always: bool) -> None:
+        rem = self.store.check_cooldown(self.rate_key)
+        if rem > 0.1:
+            self._err.config(text=f"Too many failed attempts. Wait {int(rem) + 1}s...")
+            return
+        pw = self._pw_entry.get()
+        if not pw:
+            self._err.config(text="Master password is required to allow camera access.")
+            return
+        if self.store.verify_master_password(pw):
+            self.store.record_auth_result(self.rate_key, True)
+            self.decision = "allow_always" if trust_always else "allow_session"
+            self._close()
+        else:
+            cooldown = self.store.record_auth_result(self.rate_key, False)
+            self._pw_entry.delete(0, "end")
+            self._err.config(
+                text=f"Incorrect password. Wait {int(cooldown)}s..." if cooldown > 0 else "Incorrect password."
+            )
+
+    def _deny(self) -> None:
+        self.decision = "deny"
+        self._close()
+
+    def _close(self) -> None:
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Main Dashboard Window
 # ---------------------------------------------------------------------------
@@ -1983,6 +2096,20 @@ class DashboardWindow:
             font=(FONT, 9),
         ).pack(anchor="w", padx=14, pady=2)
 
+        self._cam_priv_var = tk.BooleanVar(value=bool(self.store.get_setting("camera_privacy_guard", True)))
+        tk.Checkbutton(
+            scard,
+            text="Camera Privacy Guard: Ask my permission whenever any other app tries to use the camera",
+            variable=self._cam_priv_var,
+            command=lambda: self.store.update_settings({"camera_privacy_guard": bool(self._cam_priv_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
         self._autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         tk.Checkbutton(
             scard,
@@ -2022,7 +2149,9 @@ class DashboardWindow:
         brow4.pack(fill="x", padx=16, pady=(0, 12))
         self._runtime_btn = _btn(brow4, "Deploy Hidden Copy (Survives Desktop Delete)", self._deploy_protected_runtime, bg=SURFACE_ALT, hover="#283548")
         self._runtime_btn.pack(side="left", padx=(0, 6))
-        _btn(brow4, "Lock Task Manager (taskmgr.exe)", self._lock_taskmgr, bg=SURFACE_ALT, hover="#283548").pack(side="left")
+        _btn(brow4, "Lock Task Manager (taskmgr.exe)", self._lock_taskmgr, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
+        self._cam_trusted_btn = _btn(brow4, "Clear Trusted Camera Apps", self._clear_trusted_cameras, bg=SURFACE_ALT, hover="#283548")
+        self._cam_trusted_btn.pack(side="left")
 
         ncard = tk.Frame(container, bg="#172033", highlightthickness=1, highlightbackground=BORDER)
         ncard.pack(fill="x", padx=(0, 6), pady=(0, 8))
@@ -2140,6 +2269,9 @@ class DashboardWindow:
                 text="Sync Hidden Copy (Protected in AppData)" if rt_ok else "Deploy Hidden Copy (Survives Desktop Delete)",
                 bg=SUCCESS if rt_ok else SURFACE_ALT,
             )
+        if hasattr(self, "_cam_trusted_btn"):
+            n_cam = len(self.store.list_camera_trusted_apps())
+            self._cam_trusted_btn.config(text=f"Clear Trusted Camera Apps ({n_cam})")
 
     def _refresh_log(self) -> None:
         if hasattr(self, "_intruder_tab_btn"):
@@ -2443,6 +2575,15 @@ class DashboardWindow:
             else:
                 messagebox.showwarning("Cancelled", "Administrator UAC permission was cancelled or failed.", parent=self.win)
         self._refresh_face_info()
+
+    def _clear_trusted_cameras(self) -> None:
+        n = self.store.clear_camera_trusted_apps()
+        self._refresh_face_info()
+        messagebox.showinfo(
+            "Trusted Cameras Cleared",
+            f"Removed {n} trusted camera app(s). Any non-AppLock app accessing the camera will ask permission again.",
+            parent=self.win,
+        )
 
     def _lock_taskmgr(self) -> None:
         tm = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Taskmgr.exe")

@@ -58,6 +58,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_failed_attempts": 5,
         "lock_all_hotkey": "Ctrl+Alt+L",
         "pause_hotkey": "Ctrl+Shift+P",
+        "camera_privacy_guard": True,
         "intruder_capture_enabled": True,
         "intruder_delay_seconds": 5.0,
         "hide_tray_icon": False,
@@ -67,6 +68,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "face_embeddings": [],
     # Encrypted intruder alert metadata (images stored as AES-256-GCM .enc blobs)
     "intruder_alerts": [],
+    # Trusted camera apps (normalized exe paths or UWP package ids allowed without asking)
+    "camera_trusted_apps": [],
     # profile_dir -> {display_name, password_hash, enabled, allow_face_id, allow_master_fallback}
     "chrome_profiles": {},
     # normalized_exe_path -> {display_name, exe_path, password_hash, enabled, allow_face_id, allow_master_fallback}
@@ -442,6 +445,33 @@ class ConfigStore:
                 ))
             return out
 
+    # --- Camera Privacy Trusted Apps ---
+    def list_camera_trusted_apps(self) -> list[str]:
+        with self._lock:
+            return list(self._data.get("camera_trusted_apps", []))
+
+    def is_camera_trusted(self, app_key: str) -> bool:
+        norm = app_key.strip().lower()
+        with self._lock:
+            return norm in {x.strip().lower() for x in self._data.get("camera_trusted_apps", [])}
+
+    def add_camera_trusted_app(self, app_key: str) -> None:
+        norm = app_key.strip().lower()
+        if not norm:
+            return
+        with self._lock:
+            trusted = [x for x in self._data.get("camera_trusted_apps", []) if x.strip().lower() != norm]
+            trusted.append(norm)
+            self._data["camera_trusted_apps"] = trusted
+            self.save()
+
+    def clear_camera_trusted_apps(self) -> int:
+        with self._lock:
+            n = len(self._data.get("camera_trusted_apps", []))
+            self._data["camera_trusted_apps"] = []
+            self.save()
+            return n
+
     # --- App locks ---
     def set_app_lock(
         self,
@@ -534,6 +564,33 @@ class ConfigStore:
                     exe_path=item.get("exe_path", key),
                 ))
             return out
+
+    # --- Camera Privacy Trusted Apps ---
+    def list_camera_trusted_apps(self) -> list[str]:
+        with self._lock:
+            return list(self._data.get("camera_trusted_apps", []))
+
+    def is_camera_trusted(self, app_key: str) -> bool:
+        norm = app_key.strip().lower()
+        with self._lock:
+            return norm in {x.strip().lower() for x in self._data.get("camera_trusted_apps", [])}
+
+    def add_camera_trusted_app(self, app_key: str) -> None:
+        norm = app_key.strip().lower()
+        if not norm:
+            return
+        with self._lock:
+            trusted = [x for x in self._data.get("camera_trusted_apps", []) if x.strip().lower() != norm]
+            trusted.append(norm)
+            self._data["camera_trusted_apps"] = trusted
+            self.save()
+
+    def clear_camera_trusted_apps(self) -> int:
+        with self._lock:
+            n = len(self._data.get("camera_trusted_apps", []))
+            self._data["camera_trusted_apps"] = []
+            self.save()
+            return n
 
     # --- Verification + rate limiting ---
     def check_cooldown(self, key: str) -> float:
