@@ -108,6 +108,19 @@ def create_chrome_gate_shortcut(
     return lnk_path
 
 
+def create_all_locked_chrome_shortcuts(
+    store: ConfigStore,
+    app_entry: Path,
+    folder: Optional[Path] = None,
+) -> list[Path]:
+    """Create Desktop pre-launch gate shortcuts for every enabled locked Chrome profile."""
+    created: list[Path] = []
+    for r in store.list_chrome_rules():
+        if r.enabled:
+            created.append(create_chrome_gate_shortcut(app_entry, r.key, r.display_name, folder=folder))
+    return created
+
+
 def create_app_gate_shortcut(
     app_entry: Path,
     exe_path: str,

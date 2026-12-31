@@ -42,6 +42,7 @@ from .ifeo import (
     list_active_ifeo_hooks,
 )
 from .shortcuts import (
+    create_all_locked_chrome_shortcuts,
     create_app_gate_shortcut,
     create_chrome_gate_shortcut,
     create_control_shortcuts,
@@ -1554,11 +1555,12 @@ class DashboardWindow:
 
         btns = tk.Frame(self._tab_chrome, bg=BG)
         btns.pack(side="bottom", fill="x", padx=4, pady=(6, 8))
-        _btn(btns, "Lock / Edit Password", self._chrome_lock_edit, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 6))
-        _btn(btns, "Lock ALL Profiles...", self._chrome_lock_all_profiles, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
-        _btn(btns, "Remove Lock", self._chrome_remove, bg=DANGER, hover="#dc2626").pack(side="left", padx=6)
-        _btn(btns, "Desktop Shortcut", self._chrome_create_shortcut, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=6)
-        _btn(btns, "Wrap Chrome Shortcuts", self._chrome_patch_shortcuts, bg=SURFACE_ALT, hover="#283548").pack(side="right")
+        _btn(btns, "Lock / Edit Password", self._chrome_lock_edit, bg=ACCENT, hover=ACCENT_HOVER, bold=True).pack(side="left", padx=(0, 5))
+        _btn(btns, "Lock ALL Profiles...", self._chrome_lock_all_profiles, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=5)
+        _btn(btns, "Remove Lock", self._chrome_remove, bg=DANGER, hover="#dc2626").pack(side="left", padx=5)
+        _btn(btns, "Desktop Shortcut", self._chrome_create_shortcut, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=5)
+        _btn(btns, "Create All Shortcuts", self._chrome_create_all_shortcuts, bg=SUCCESS, hover="#059669", bold=True).pack(side="left", padx=5)
+        _btn(btns, "Wrap Profile Shortcuts", self._chrome_patch_shortcuts, bg=SURFACE_ALT, hover="#283548").pack(side="right")
 
         cols = ("profile_dir", "name", "status", "face", "master")
         self._chrome_tree = ttk.Treeview(self._tab_chrome, columns=cols, show="headings", height=13)
@@ -1689,6 +1691,20 @@ class DashboardWindow:
         self._hk_status = tk.Label(hk_row, text="(Active globally)", bg=SURFACE, fg=SUCCESS, font=(FONT, 8, "bold"))
         self._hk_status.pack(side="left")
         hk_cb.bind("<<ComboboxSelected>>", lambda _e: self._change_hotkey())
+
+        self._strict_bg_var = tk.BooleanVar(value=bool(self.store.get_setting("strict_background_guard", False)))
+        tk.Checkbutton(
+            scard,
+            text="Strict Mode: Also block direct opens & internal Chrome switches (OFF = shortcuts & Lock All only)",
+            variable=self._strict_bg_var,
+            command=lambda: self.store.update_settings({"strict_background_guard": bool(self._strict_bg_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
 
         self._min_relock_var = tk.BooleanVar(value=bool(self.store.get_setting("relock_on_minimize", False)))
         tk.Checkbutton(
@@ -1947,6 +1963,18 @@ class DashboardWindow:
             return
         lnk = create_chrome_gate_shortcut(self.app_entry, pdir, label)
         messagebox.showinfo("Shortcut Created", f"Created pre-launch shortcut:\n{lnk}\n\nClicking it prompts AppLock BEFORE Chrome starts.", parent=self.win)
+
+    def _chrome_create_all_shortcuts(self) -> None:
+        created = create_all_locked_chrome_shortcuts(self.store, self.app_entry)
+        if created:
+            messagebox.showinfo(
+                "Shortcuts Created",
+                f"Created {len(created)} Desktop shortcut(s) for all locked Chrome profiles!\n"
+                "Each shortcut prompts Camera Face ID / Password BEFORE Chrome starts.",
+                parent=self.win,
+            )
+        else:
+            messagebox.showinfo("No Locked Profiles", "Lock at least one Chrome profile first.", parent=self.win)
 
     def _chrome_patch_shortcuts(self) -> None:
         patched = patch_existing_chrome_shortcuts(self.store, self.app_entry)

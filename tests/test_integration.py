@@ -74,7 +74,8 @@ class TestIntegrationPipeline(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isfile(CHARMAP_EXE), "charmap.exe missing")
     def test_01_app_spawn_suspend_unlock_reclose_relock_cancel_pipeline(self) -> None:
-        """Full lifecycle: launch -> <300ms suspend+hide -> unlock -> close -> auto re-lock -> launch -> cancel -> killed."""
+        """Full Strict-Mode lifecycle: launch -> suspend+hide -> unlock -> close -> auto re-lock -> cancel -> killed."""
+        self.store.update_settings({"strict_background_guard": True})
         norm = self.store.set_app_lock(CHARMAP_EXE, "Character Map", "CharmPW#1")
         events: list[tuple[str, str]] = []
         ev_flag = threading.Event()
@@ -140,6 +141,7 @@ class TestIntegrationPipeline(unittest.TestCase):
     @unittest.skipUnless(os.path.isfile(CHARMAP_EXE), "charmap.exe missing")
     def test_02_lock_all_now_and_ipc_allow_ticket_pipeline(self) -> None:
         """Verify IPC allow ticket, Lock All minimizes without killing bg process, and restoring prompts unlock."""
+        self.store.update_settings({"strict_background_guard": True})
         norm = self.store.set_app_lock(CHARMAP_EXE, "Character Map", "CharmPW#1")
         sid = f"app:{norm}"
         prompts: list[str] = []
@@ -387,6 +389,54 @@ class TestIntegrationPipeline(unittest.TestCase):
                 if cap is not None:
                     cap.release()
                     self.assertIsNotNone(frame)
+
+    @unittest.skipUnless(os.path.isfile(CHARMAP_EXE), "charmap.exe missing")
+    def test_08_shortcut_only_default_mode_does_not_interrupt_direct_reopen(self) -> None:
+        """In default Shortcut-Only mode (strict_background_guard=False), normal opens do NOT prompt,
+        while Lock All Now DOES minimize & require unlock on restore."""
+        self.assertFalse(bool(self.store.get_setting("strict_background_guard")))
+        self.store.set_app_lock(CHARMAP_EXE, "Character Map", "CharmPW#1")
+        prompts: list[str] = []
+        ev = threading.Event()
+        guard = AppLockGuard(self.store, on_lock_required=lambda _r, sid: (prompts.append(sid), ev.set()))
+        guard.start()
+        p = None
+        try:
+            p = subprocess.Popen([CHARMAP_EXE])
+            def find_hwnd():
+                found = []
+                def cb(h, _):
+                    if win32gui.IsWindowVisible(h) and not win32gui.GetWindow(h, win32con.GW_OWNER):
+                        try:
+                            _, wp = win32process.GetWindowThreadProcessId(h)
+                            if wp == p.pid:
+                                found.append(h)
+                        except Exception:
+                            pass
+                    return True
+                win32gui.EnumWindows(cb, None)
+                return found[0] if found else 0
+            self.assertTrue(_wait_until(lambda: find_hwnd() != 0, timeout=3.0))
+            hwnd = find_hwnd()
+            time.sleep(0.35)
+            # Normal open did NOT trigger lock popup in Shortcut-Only mode!
+            self.assertEqual(prompts, [])
+
+            # Lock All Now STILL minimizes & locks it until restored!
+            cnt = guard.lock_all_now()
+            self.assertGreaterEqual(cnt, 1)
+            self.assertTrue(_wait_until(lambda: win32gui.IsIconic(hwnd), timeout=2.0))
+            ctypes.windll.user32.ShowWindowAsync(hwnd, win32con.SW_RESTORE)
+            self.assertTrue(ev.wait(timeout=2.0))
+            guard.resolve_unlock(f"app:{normalize_exe_path(CHARMAP_EXE)}", "password")
+        finally:
+            guard.stop()
+            if p and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=2.0)
+                except Exception:
+                    p.kill()
 
 
 if __name__ == "__main__":

@@ -405,39 +405,39 @@ class AppLockGuard:
         to_minimize: list[tuple[int, LockRule, str]] = []
         with self._lock:
             count = len(self._unlocked_chrome) + len(self._unlocked_apps)
-            for sid, hwnds in list(self._unlocked_chrome.items()):
-                pdir = sid[len("chrome:"):]
-                rule = self._chrome_rules.get(pdir)
-                for h in hwnds:
-                    if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h):
-                        if rule:
-                            to_minimize.append((h, rule, sid))
-            for sid, sess in list(self._unlocked_apps.items()):
-                norm = sid[len("app:"):]
-                rule = self._app_rules.get(norm)
-                hwnds_set = set(sess.get("hwnds", set()))
-                pids_set = set(sess.get("pids", set()))
-                if not hwnds_set and pids_set:
-                    # Find visible top-level windows belonging to these PIDs
-                    found_h: list[int] = []
-                    def _find_pid_wins(h, _):
-                        if win32gui.IsWindowVisible(h) and not win32gui.GetWindow(h, win32con.GW_OWNER):
-                            try:
-                                _, wpid = win32process.GetWindowThreadProcessId(h)
-                                if wpid in pids_set:
-                                    found_h.append(h)
-                            except Exception:
-                                pass
-                        return True
-                    try:
-                        win32gui.EnumWindows(_find_pid_wins, None)
-                    except Exception:
-                        pass
-                    hwnds_set.update(found_h)
-                for h in hwnds_set:
-                    if win32gui.IsWindow(h) and win32gui.IsWindowVisible(h):
-                        if rule:
-                            to_minimize.append((h, rule, sid))
+            chrome_rules = dict(self._chrome_rules)
+            app_rules = dict(self._app_rules)
+            known_chrome_profs = set(chrome_rules.keys())
+
+            # Scan all currently visible windows matching any enabled locked Chrome profile or app
+            found_hwnds: list[int] = []
+            try:
+                win32gui.EnumWindows(lambda h, _: (found_hwnds.append(h), True)[1], None)
+            except Exception:
+                pass
+
+            seen_h: set[int] = set()
+            for h in found_hwnds:
+                if not _is_real_toplevel_window(h) or win32gui.IsIconic(h):
+                    continue
+                try:
+                    _, wpid = win32process.GetWindowThreadProcessId(h)
+                except Exception:
+                    continue
+                if not wpid or wpid == self._own_pid:
+                    continue
+                exe_path, norm_exe = self._get_exe_cached(wpid)
+                if not exe_path:
+                    continue
+                exe_base = os.path.basename(exe_path).lower()
+                if exe_base == "chrome.exe" and chrome_rules and _is_chrome_widget_hwnd(h):
+                    pdir = get_chrome_profile_for_hwnd(h, known_chrome_profs)
+                    if pdir and pdir in chrome_rules:
+                        to_minimize.append((h, chrome_rules[pdir], f"chrome:{pdir}"))
+                        seen_h.add(h)
+                elif norm_exe in app_rules:
+                    to_minimize.append((h, app_rules[norm_exe], f"app:{norm_exe}"))
+                    seen_h.add(h)
 
             self._unlocked_chrome.clear()
             self._unlocked_apps.clear()
@@ -445,6 +445,7 @@ class AppLockGuard:
             grace_until = time.monotonic() + 0.6
             for h, rule, sid in to_minimize:
                 self._locked_resting_hwnds[h] = (rule, sid, grace_until)
+            count = max(count, len(seen_h))
 
         for h, _rule, _sid in to_minimize:
             try:
@@ -767,7 +768,7 @@ class AppLockGuard:
     def _proc_loop(self) -> None:
         while self._running:
             try:
-                if self.is_enabled:
+                if self.is_enabled and bool(self.store.get_setting("strict_background_guard", False)):
                     self._scan_processes()
             except Exception:
                 pass
@@ -821,6 +822,10 @@ class AppLockGuard:
                     self.on_lock_required(rest_rule, rest_sid)
                 except Exception:
                     self.resolve_cancel(rest_sid, reason="error")
+            return
+
+        # In Shortcut-Only mode (strict_background_guard=False), do NOT intercept normal opens/reopens!
+        if not bool(self.store.get_setting("strict_background_guard", False)):
             return
 
         is_chrome_cls = _is_chrome_widget_hwnd(hwnd)
