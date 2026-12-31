@@ -78,23 +78,30 @@ def is_elevated_task_installed() -> bool:
         return False
 
 
-def install_elevated_task(app_entry: Path) -> bool:
-    """Register an elevated logon Scheduled Task (RL HIGHEST) via UAC prompt."""
-    if os.name != "nt":
-        return False
-    pw = _pythonw_exe()
-    tr = f'"{pw}" "{app_entry}" --daemon'
-    xml_content = f"""<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mitigation/task">
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
+from xml.sax.saxutils import escape as _xml_escape
+
+
+def build_elevated_task_xml(
+    app_entry: Path,
+    *,
+    elevated: bool = True,
+    logon_trigger: bool = True,
+) -> str:
+    """Build valid Windows Task Scheduler XML (2004/02/mit/task)."""
+    pw = _xml_escape(_pythonw_exe())
+    args = _xml_escape(f'"{app_entry}" --daemon')
+    workdir = _xml_escape(str(app_entry.parent))
+    trigger_xml = (
+        "<LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>"
+        if logon_trigger
+        else "<TimeTrigger>\n      <StartBoundary>2099-01-01T00:00:00</StartBoundary>\n      <Enabled>false</Enabled>\n    </TimeTrigger>"
+    )
+    run_level_xml = "\n      <RunLevel>HighestAvailable</RunLevel>" if elevated else ""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Principals>
     <Principal id="Author">
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
+      <LogonType>InteractiveToken</LogonType>{run_level_xml}
     </Principal>
   </Principals>
   <Settings>
@@ -109,39 +116,84 @@ def install_elevated_task(app_entry: Path) -> bool:
       <Count>999</Count>
     </RestartOnFailure>
   </Settings>
+  <Triggers>
+    {trigger_xml}
+  </Triggers>
   <Actions Context="Author">
     <Exec>
       <Command>{pw}</Command>
-      <Arguments>"{app_entry}" --daemon</Arguments>
-      <WorkingDirectory>{app_entry.parent}</WorkingDirectory>
+      <Arguments>{args}</Arguments>
+      <WorkingDirectory>{workdir}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
 """
+
+
+def _run_elevated_schtasks(args: str, workdir: str | None = None, timeout_ms: int = 30000) -> int | None:
+    """Launch schtasks.exe elevated via UAC and wait for its exit code."""
+    import ctypes.wintypes as wt
+
+    class _SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("fMask", ctypes.c_ulong),
+            ("hwnd", wt.HWND),
+            ("lpVerb", wt.LPCWSTR),
+            ("lpFile", wt.LPCWSTR),
+            ("lpParameters", wt.LPCWSTR),
+            ("lpDirectory", wt.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wt.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wt.LPCWSTR),
+            ("hkeyClass", wt.HKEY),
+            ("dwHotKey", wt.DWORD),
+            ("hIconOrMonitor", wt.HANDLE),
+            ("hProcess", wt.HANDLE),
+        ]
+
+    SEE_MASK_NOCLOSEPROCESS = 0x00000040
+    sei = _SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(sei)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = "schtasks.exe"
+    sei.lpParameters = args
+    sei.lpDirectory = workdir
+    sei.nShow = 0
+    if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)):
+        return None
+    if not sei.hProcess:
+        return None
+    try:
+        ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, timeout_ms)
+        exit_code = wt.DWORD(1)
+        ctypes.windll.kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code))
+        return int(exit_code.value)
+    finally:
+        ctypes.windll.kernel32.CloseHandle(sei.hProcess)
+
+
+def install_elevated_task(app_entry: Path) -> bool:
+    """Register an elevated logon Scheduled Task (RL HIGHEST) via UAC prompt."""
+    if os.name != "nt":
+        return False
+    xml_content = build_elevated_task_xml(app_entry, elevated=True, logon_trigger=True)
     xml_path = Path(tempfile.gettempdir()) / "applock_task.xml"
     xml_path.write_text(xml_content, encoding="utf-16")
 
     args = f'/Create /TN "{TASK_NAME}" /XML "{xml_path}" /F'
-    res = ctypes.windll.shell32.ShellExecuteW(None, "runas", "schtasks.exe", args, str(app_entry.parent), 0)
-    if res <= 32:
-        return False
-    for _ in range(25):
-        time.sleep(0.2)
-        if is_elevated_task_installed():
-            return True
-    return is_elevated_task_installed()
+    rc = _run_elevated_schtasks(args, workdir=str(app_entry.parent))
+    try:
+        xml_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return rc == 0 and is_elevated_task_installed()
 
 
 def uninstall_elevated_task() -> bool:
     if os.name != "nt":
         return False
-    res = ctypes.windll.shell32.ShellExecuteW(
-        None, "runas", "schtasks.exe", f'/Delete /TN "{TASK_NAME}" /F', None, 0
-    )
-    if res <= 32:
-        return False
-    for _ in range(25):
-        time.sleep(0.2)
-        if not is_elevated_task_installed():
-            return True
-    return not is_elevated_task_installed()
+    rc = _run_elevated_schtasks(f'/Delete /TN "{TASK_NAME}" /F')
+    return rc == 0 and not is_elevated_task_installed()

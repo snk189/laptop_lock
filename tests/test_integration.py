@@ -567,6 +567,26 @@ class TestIntegrationPipeline(unittest.TestCase):
         finally:
             prot.STOP_TOKEN_FILE = orig_tok
 
+        # Validate Task Scheduler XML (2004/02/mit/task) both structurally and with schtasks.exe
+        app_entry = ROOT / "app_lock.py"
+        elev_xml = prot.build_elevated_task_xml(app_entry, elevated=True, logon_trigger=True)
+        self.assertIn("http://schemas.microsoft.com/windows/2004/02/mit/task", elev_xml)
+        self.assertIn("<RunLevel>HighestAvailable</RunLevel>", elev_xml)
+        self.assertIn("<LogonTrigger>", elev_xml)
+        probe_xml = prot.build_elevated_task_xml(app_entry, elevated=False, logon_trigger=False)
+        probe_file = Path(tempfile.gettempdir()) / "applock_unittest_task.xml"
+        probe_file.write_text(probe_xml, encoding="utf-16")
+        try:
+            r = subprocess.run(
+                ["schtasks", "/Create", "/TN", "AppLockGuard_UnitTest_Probe", "/XML", str(probe_file), "/F"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, msg=f"schtasks XML validation failed: {r.stderr}")
+        finally:
+            subprocess.run(["schtasks", "/Delete", "/TN", "AppLockGuard_UnitTest_Probe", "/F"], capture_output=True)
+            probe_file.unlink(missing_ok=True)
+
         # Both visible tray (hide_icon=False) and Stealth tray (hide_icon=True) must start & stop without error
         for hide in (False, True):
             tray = TrayIcon(
