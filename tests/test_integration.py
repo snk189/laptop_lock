@@ -593,8 +593,9 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertIn("taskmgr.exe", tool_names)
         self.assertIn("regedit.exe", tool_names)
         self.assertIn("mmc.exe", tool_names)
-        self.assertIn("powershell.exe", tool_names)
-        self.assertIn("cmd.exe", tool_names)
+        self.assertIn("windowsterminal.exe", tool_names)
+        self.assertNotIn("cmd.exe", tool_names)
+        self.assertNotIn("powershell.exe", tool_names)
 
         from applock.ifeo import IFEO_BLOCKLIST
         self.assertNotIn("taskmgr.exe", IFEO_BLOCKLIST)

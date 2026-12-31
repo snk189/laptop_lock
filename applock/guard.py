@@ -430,6 +430,13 @@ class AppLockGuard:
                 "hook_alive": bool(self._hook_thread and self._hook_thread.is_alive()),
             }
 
+    def has_allow_ticket(self, kind: str, key: str) -> bool:
+        norm = normalize_exe_path(key) if kind == "app" else key
+        sid = f"{kind}:{norm}"
+        now = time.monotonic()
+        with self._lock:
+            return self._allow_tickets.get(sid, 0.0) > now
+
     def grant_allow_ticket(self, kind: str, key: str, ttl_seconds: float = 20.0) -> None:
         norm = normalize_exe_path(key) if kind == "app" else key
         sid = f"{kind}:{norm}"
@@ -551,7 +558,7 @@ class AppLockGuard:
                     "window_only": pend.window_only,
                 }
                 self._allow_tickets.pop(session_id, None)
-                self._show_grace[session_id] = time.monotonic() + 1.0
+                self._show_grace[session_id] = time.monotonic() + (1.0 if hwnds else 0.8)
 
         for pid in susp_pids:
             _resume_pid(pid)
@@ -722,6 +729,10 @@ class AppLockGuard:
                     elif base in basenames and base not in PROTECTED_EXE_NAMES and base not in HEADLESS_CLI_NAMES:
                         exe, norm = self._get_exe_cached(pid)
                         rule = app_rules.get(norm)
+                        if rule is None and base == "windowsterminal.exe":
+                            rule = next((r for r in app_rules.values() if os.path.basename(r.exe_path or r.key).lower() == "windowsterminal.exe"), None)
+                            if rule is not None:
+                                norm = rule.key
                         if rule and rule.enabled:
                             app_matches.append((pid, norm, rule))
                 ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
@@ -929,27 +940,28 @@ class AppLockGuard:
             rule = app_rules[norm_exe]
             session_id = f"app:{norm_exe}"
 
-        # On Windows 11, interactive cmd.exe / powershell.exe windows are hosted by WindowsTerminal.exe or conhost.exe.
+        # Match WindowsTerminal.exe directly by basename (survives Store version updates) or conhost/WT host rules.
         if rule is None and app_rules and exe_base in ("windowsterminal.exe", "conhost.exe"):
             try:
                 cls_name = win32gui.GetClassName(hwnd)
             except Exception:
                 cls_name = ""
             if cls_name in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"):
-                try:
-                    wtitle = (win32gui.GetWindowText(hwnd) or "").lower()
-                except Exception:
-                    wtitle = ""
                 by_base = {os.path.basename(r.exe_path or r.key).lower(): (k, r) for k, r in app_rules.items() if r.enabled}
                 cand: Optional[tuple[str, LockRule]] = None
-                if "powershell" in wtitle or "pwsh" in wtitle:
-                    cand = by_base.get("powershell.exe") or by_base.get("pwsh.exe")
-                elif "cmd.exe" in wtitle or "command prompt" in wtitle:
-                    cand = by_base.get("cmd.exe")
-                if cand is None and exe_base == "windowsterminal.exe":
-                    cand = by_base.get("windowsterminal.exe") or by_base.get("wt.exe") or by_base.get("powershell.exe") or by_base.get("cmd.exe")
-                elif cand is None and exe_base == "conhost.exe":
-                    cand = by_base.get("cmd.exe") or by_base.get("powershell.exe")
+                if exe_base == "windowsterminal.exe":
+                    cand = by_base.get("windowsterminal.exe") or by_base.get("wt.exe")
+                if cand is None:
+                    try:
+                        wtitle = (win32gui.GetWindowText(hwnd) or "").lower()
+                    except Exception:
+                        wtitle = ""
+                    if "powershell" in wtitle or "pwsh" in wtitle:
+                        cand = by_base.get("powershell.exe") or by_base.get("pwsh.exe")
+                    elif "cmd.exe" in wtitle or "command prompt" in wtitle:
+                        cand = by_base.get("cmd.exe")
+                    if cand is None and exe_base == "conhost.exe":
+                        cand = by_base.get("cmd.exe") or by_base.get("powershell.exe") or by_base.get("windowsterminal.exe")
                 if cand is not None:
                     session_id = f"app:{cand[0]}"
                     rule = cand[1]
@@ -1037,7 +1049,7 @@ class AppLockGuard:
                     if win32gui.IsWindow(h) and (in_grace or win32gui.IsWindowVisible(h))
                 }
                 alive_p = {p for p in sess["pids"] if psutil.pid_exists(p)}
-                if (sess.get("window_only") and not alive_h) or (not alive_p and not alive_h):
+                if not in_grace and ((sess.get("window_only") and not alive_h) or (not alive_p and not alive_h)):
                     self._unlocked_apps.pop(sid, None)
                     self._show_grace.pop(sid, None)
                     continue

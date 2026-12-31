@@ -2459,10 +2459,10 @@ class DashboardWindow:
         names = ", ".join(os.path.basename(p) for _, p in tools)
         if not messagebox.askyesno(
             "Lock All Tamper & Admin Tools",
-            f"Lock {len(tools)} system/command tools behind your Master Password & Face ID?\n\n"
+            f"Lock {len(tools)} admin tools behind your Master Password & Face ID?\n\n"
             f"{names}\n\n"
-            "Anyone trying to run Task Manager, PowerShell, CMD, Taskkill, Registry Editor, "
-            "Task Scheduler, or Service commands will be blocked immediately.",
+            "Anyone trying to open Task Manager, Windows Terminal, Registry Editor, "
+            "MMC / Task Scheduler, or System Configuration will be blocked immediately.",
             parent=self.win,
         ):
             return

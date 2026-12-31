@@ -36,15 +36,43 @@ TAMPER_TOOL_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("Registry Editor", r"%SystemRoot%\regedit.exe"),
     ("MMC (Task Scheduler / Services)", r"%SystemRoot%\System32\mmc.exe"),
     ("System Configuration", r"%SystemRoot%\System32\msconfig.exe"),
-    ("Windows PowerShell (Interactive)", r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"),
-    ("PowerShell 7 (Interactive)", "pwsh.exe"),
-    ("Command Prompt (Interactive)", r"%SystemRoot%\System32\cmd.exe"),
-    ("Windows Terminal", "wt.exe"),
     ("Process Explorer", "procexp.exe"),
     ("Process Explorer 64", "procexp64.exe"),
     ("System Informer", "SystemInformer.exe"),
     ("Process Hacker", "ProcessHacker.exe"),
 )
+
+
+def _find_windows_terminal_exe() -> str | None:
+    """Locate WindowsTerminal.exe via Windows AppModel package registry (no ACL glob error)."""
+    if os.name == "nt":
+        try:
+            import winreg
+            pkg_root = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, pkg_root) as k:
+                candidates: list[str] = []
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(k, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if sub.startswith("Microsoft.WindowsTerminal_"):
+                        try:
+                            with winreg.OpenKey(k, sub) as sk:
+                                folder, _ = winreg.QueryValueEx(sk, "PackageRootFolder")
+                                wt_exe = os.path.join(str(folder), "WindowsTerminal.exe")
+                                if os.path.isfile(wt_exe):
+                                    candidates.append(os.path.abspath(wt_exe))
+                        except OSError:
+                            continue
+                if candidates:
+                    candidates.sort(reverse=True)
+                    return candidates[0]
+        except Exception:
+            pass
+    return None
 
 
 def _set_hidden_system_attr(path: Path) -> None:
@@ -59,7 +87,7 @@ def _set_hidden_system_attr(path: Path) -> None:
 
 
 def discover_system_tamper_tools() -> list[tuple[str, str]]:
-    """Return existing system admin / command tools that could kill or remove AppLock."""
+    """Return existing system GUI admin tools + Windows Terminal."""
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
     for label, raw in TAMPER_TOOL_CANDIDATES:
@@ -78,24 +106,12 @@ def discover_system_tamper_tools() -> list[tuple[str, str]]:
                 seen.add(norm)
                 found.append((label, path))
 
-    # Also detect actual WindowsTerminal.exe host (which runs CMD & PowerShell windows on Win 11)
-    try:
-        import glob
-        wt_glob = os.path.join(
-            os.environ.get("ProgramFiles", r"C:\Program Files"),
-            "WindowsApps",
-            "Microsoft.WindowsTerminal_*",
-            "WindowsTerminal.exe",
-        )
-        for wt_exe in sorted(glob.glob(wt_glob), reverse=True):
-            if os.path.isfile(wt_exe):
-                norm = os.path.normcase(os.path.abspath(wt_exe))
-                if norm not in seen:
-                    seen.add(norm)
-                    found.append(("Windows Terminal Host", os.path.abspath(wt_exe)))
-                break
-    except Exception:
-        pass
+    wt_exe = _find_windows_terminal_exe()
+    if wt_exe:
+        norm = os.path.normcase(wt_exe)
+        if norm not in seen:
+            seen.add(norm)
+            found.append(("Windows Terminal", wt_exe))
     return found
 
 

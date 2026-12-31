@@ -246,6 +246,7 @@ class AppLockController:
         self._queued_sids: set[str] = set()
         self._active_prompt_sid: Optional[str] = None
         self._active_prompt_dlg = None
+        self._ifeo_open_keys: set[str] = set()
         self._dashboard: Optional[DashboardWindow] = None
         self._intruder_dlg = None
         self._master_prompt_open = False
@@ -278,6 +279,8 @@ class AppLockController:
         cmd = str(payload.get("cmd", ""))
         if cmd == "ping":
             snap = self.guard.debug_snapshot()
+            snap["hotkey_active"] = self.tray.hotkey_active
+            snap["pause_hotkey_active"] = self.tray.pause_hotkey_active
             snap["ok"] = True
             return snap
         if cmd == "allow":
@@ -320,7 +323,7 @@ class AppLockController:
             rule = self.store.get_app_rule(norm)
             if not self.guard.is_enabled or rule is None or not rule.enabled:
                 return {"ok": True, "allow": True}
-            if self.guard.is_session_unlocked("app", rule.key):
+            if self.guard.is_session_unlocked("app", rule.key) or self.guard.has_allow_ticket("app", rule.key):
                 return {"ok": True, "allow": True}
             self._ui_queue.put(("ifeo_gate", exe, extra_args))
             return {"ok": True, "handed_off": True}
@@ -619,20 +622,40 @@ class AppLockController:
 
         norm = normalize_exe_path(target_exe)
         rule = self.store.get_app_rule(norm)
-        if not self.guard.is_enabled or rule is None or not rule.enabled or self.guard.is_session_unlocked("app", rule.key):
-            launch_bypassing_ifeo(os.path.abspath(target_exe), extra_args)
+        if (
+            not self.guard.is_enabled
+            or rule is None
+            or not rule.enabled
+            or self.guard.is_session_unlocked("app", rule.key)
+            or self.guard.has_allow_ticket("app", rule.key)
+        ):
+            try:
+                launch_bypassing_ifeo(os.path.abspath(target_exe), extra_args)
+            except Exception:
+                pass
             return
 
+        if rule.key in self._ifeo_open_keys:
+            return
+        self._ifeo_open_keys.add(rule.key)
+
         def _done(method: Optional[str]) -> None:
+            self._ifeo_open_keys.discard(rule.key)
+            if self._active_prompt_dlg is dlg:
+                self._active_prompt_dlg = None
             if not method:
                 self.store.log_event("cancelled_ifeo", "app", rule.display_name, "")
                 return
             self.store.log_event("unlocked_ifeo", "app", rule.display_name, method)
-            self.guard.grant_allow_ticket("app", rule.key, ttl_seconds=15.0)
-            launch_bypassing_ifeo(rule.exe_path or os.path.abspath(target_exe), extra_args)
+            self.guard.grant_allow_ticket("app", rule.key, ttl_seconds=20.0)
+            try:
+                launch_bypassing_ifeo(rule.exe_path or os.path.abspath(target_exe), extra_args)
+            except Exception as exc:
+                from tkinter import messagebox
+                messagebox.showerror("Launch Failed", str(exc), parent=self.root)
             self.root.after(220, self._maybe_notify_intruders)
 
-        LockPromptDialog(
+        dlg = LockPromptDialog(
             parent=self.root,
             store=self.store,
             title_label=rule.display_name,
@@ -646,6 +669,7 @@ class AppLockController:
             use_shield=False,
             target_kind="app",
         )
+        self._active_prompt_dlg = dlg
 
     def _maybe_notify_intruders(self) -> None:
         self.store.reload()
@@ -674,11 +698,11 @@ class AppLockController:
                 if kind == "lock_prompt":
                     self._enqueue_lock_prompt(item[1], item[2])
                 elif kind == "open_dashboard":
-                    self._open_dashboard()
+                    self.root.after(5, self._open_dashboard)
                 elif kind == "lock_all":
                     self._lock_all_now()
                 elif kind == "launch_chrome_picker":
-                    self._warm_launch_chrome_picker()
+                    self.root.after(5, self._warm_launch_chrome_picker)
                 elif kind == "launch_chrome":
                     self._warm_launch_gate("chrome", item[1])
                 elif kind == "launch_app":
@@ -693,13 +717,15 @@ class AppLockController:
                             f"{cnt} unrecognized unlock attempt(s) captured.",
                         )
                 elif kind == "toggle_guard_tray":
-                    self._toggle_guard_from_tray()
+                    self.root.after(5, self._toggle_guard_from_tray)
                 elif kind == "request_exit":
-                    self._request_exit()
+                    self.root.after(5, self._request_exit)
                     return
         except queue.Empty:
             pass
-        self.root.after(35, self._process_queue)
+        finally:
+            if not self._exiting:
+                self.root.after(35, self._process_queue)
 
     def _ensure_watchdog_running(self) -> None:
         if self._exiting or not bool(self.store.get_setting("watchdog_enabled", True)):
