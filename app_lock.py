@@ -362,6 +362,9 @@ class AppLockController:
     def _show_next_prompt(self) -> None:
         if self._active_prompt_sid is not None or not self._prompt_queue or self._exiting:
             return
+        if self._master_prompt_open:
+            self.root.after(150, self._show_next_prompt)
+            return
 
         rule, session_id = self._prompt_queue.popleft()
         self._queued_sids.discard(session_id)
@@ -395,7 +398,7 @@ class AppLockController:
             auto_start_camera=bool(self.store.get_setting("auto_start_camera", True)),
             on_reset_password=_make_rule_reset_cb(self.store, rule),
             on_done=_done,
-            use_shield=True,
+            use_shield=False,
         )
 
     def _process_queue(self) -> None:

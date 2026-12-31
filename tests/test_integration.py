@@ -338,6 +338,11 @@ class TestIntegrationPipeline(unittest.TestCase):
             dlg._pw_entry.insert(0, "OldPass#1")
             dlg._try_password()
             self.assertEqual(dlg.result, "password")
+            root.update()
+            # Verify lock prompt is completely destroyed, no active grab remains, and no overlay exists!
+            self.assertIsNone(root.grab_current())
+            self.assertFalse(dlg.win.winfo_exists())
+            self.assertEqual([w for w in root.winfo_children() if w.winfo_exists()], [])
 
             # Test Security Question Reset updates Argon2id hash in ConfigStore
             new_pw_holder = []

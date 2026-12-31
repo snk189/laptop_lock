@@ -90,40 +90,18 @@ def _autosize_and_center(win: tk.Toplevel | tk.Tk, min_w: int, min_h: int = 200)
 
 
 def _force_foreground_focus(win: tk.Toplevel, focus_widget: Optional[tk.Widget] = None) -> None:
-    """Reliably transfer Windows OS keyboard focus to our prompt (never leak keys to Chrome/bg)."""
+    """Safely bring prompt to front & focus entry WITHOUT AttachThreadInput (never deadlocks)."""
     try:
         win.deiconify()
         win.lift()
         win.attributes("-topmost", True)
         if os.name == "nt":
             user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
             hwnd = win.winfo_id()
-            # Top-level frame hwnd (Tkinter winfo_id on Toplevel may be wrapper or direct)
             parent_hwnd = user32.GetParent(hwnd)
             target_hwnd = parent_hwnd if parent_hwnd else hwnd
-
-            fg_hwnd = user32.GetForegroundWindow()
-            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-            my_tid = kernel32.GetCurrentThreadId()
-
-            if fg_tid and fg_tid != my_tid:
-                user32.AttachThreadInput(fg_tid, my_tid, True)
-            try:
-                if user32.GetForegroundWindow() != target_hwnd:
-                    # Standard Alt key pulse lets a guard window take foreground cleanly
-                    VK_MENU = 0x12
-                    KEYEVENTF_EXTENDEDKEY = 0x0001
-                    KEYEVENTF_KEYUP = 0x0002
-                    user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0)
-                    user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
-                user32.BringWindowToTop(target_hwnd)
-                user32.SetForegroundWindow(target_hwnd)
-                user32.SetActiveWindow(target_hwnd)
-            finally:
-                if fg_tid and fg_tid != my_tid:
-                    user32.AttachThreadInput(fg_tid, my_tid, False)
-
+            user32.BringWindowToTop(target_hwnd)
+            user32.SetForegroundWindow(target_hwnd)
         win.focus_force()
         if focus_widget is not None:
             focus_widget.focus_force()
@@ -506,7 +484,7 @@ class LockPromptDialog:
         self._cam_queue: queue.Queue = queue.Queue(maxsize=4)
         self._photo_ref = None
 
-        self._shield = ShieldOverlay(parent) if use_shield else None
+        self._shield = None  # Never block desktop with a full-screen overlay window
 
         self.win = tk.Toplevel(parent)
         self.win.title("AppLock Guard")
@@ -592,11 +570,9 @@ class LockPromptDialog:
         _bind_submit(self.win, self._try_password, (self._pw_entry,))
         _autosize_and_center(self.win, 450, 320)
 
-        # Repeatedly ensure OS foreground focus stays on our prompt so zero keystrokes leak behind!
-        for delay in (30, 120, 260):
-            self.win.after(delay, self._focus_prompt)
+        # Bring to front & focus entry cleanly (no repeated focus-steal timer loops)
+        self.win.after(20, self._focus_prompt)
         if self.face_available and auto_start_camera:
-            # Start camera immediately without artificial delay
             self._start_camera()
         self.win.after(30, self._poll_camera_queue)
         self.win.after(250, self._refresh_cooldown)
@@ -604,12 +580,6 @@ class LockPromptDialog:
     def _focus_prompt(self) -> None:
         if self._closed:
             return
-        if self._shield is not None:
-            try:
-                self._shield.win.lift()
-                self.win.lift(self._shield.win)
-            except Exception:
-                pass
         _force_foreground_focus(self.win, self._pw_entry)
 
     def _open_reset(self) -> None:
@@ -785,8 +755,21 @@ class LockPromptDialog:
         self._closed = True
         self.result = method
         self._stop_camera()
+        # Hide & release grab IMMEDIATELY so the lock window never lingers on screen!
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.withdraw()
+        except Exception:
+            pass
         if self._shield is not None:
             self._shield.close()
+        try:
+            self.win.update_idletasks()
+        except Exception:
+            pass
         try:
             self.win.destroy()
         except Exception:

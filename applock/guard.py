@@ -305,6 +305,27 @@ class AppLockGuard:
         # Already-running Chrome browser PIDs (never suspend an active browser host serving unlocked profiles)
         self._known_chrome_browser_pids: set[int] = set()
         self._seed_existing_chrome_pids()
+        self._seed_existing_chrome_sessions()
+
+    def _seed_existing_chrome_sessions(self) -> None:
+        """Keep already-open Chrome profile windows uninterrupted on guard startup;
+        reopening after close or clicking Lock All Open Now will still require password/Face ID."""
+        if os.name != "nt" or not self._chrome_rules:
+            return
+        known = set(self._chrome_rules.keys())
+
+        def _cb(hwnd, _):
+            if _is_chrome_widget_hwnd(hwnd) and _is_real_toplevel_window(hwnd, is_chrome=True):
+                pdir = get_chrome_profile_for_hwnd(hwnd, known)
+                if pdir and pdir in self._chrome_rules:
+                    sid = f"chrome:{pdir}"
+                    self._unlocked_chrome.setdefault(sid, set()).add(hwnd)
+            return True
+
+        try:
+            win32gui.EnumWindows(_cb, None)
+        except Exception:
+            pass
 
     def _seed_existing_chrome_pids(self) -> None:
         if _kernel32 is None:
