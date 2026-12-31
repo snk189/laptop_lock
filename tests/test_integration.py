@@ -838,6 +838,70 @@ class TestIntegrationPipeline(unittest.TestCase):
         reloaded.mark_breach_alerts_seen()
         self.assertEqual(len(reloaded.list_unseen_breach_alerts()), 0)
 
+    def test_16_chrome_videocapture_detection_without_consentstore(self) -> None:
+        """Verify Chrome VideoCaptureService streaming is caught via FrameServer+activity even if ConsentStore is stale."""
+        from unittest.mock import patch
+        import applock.camera_guard as cg_mod
+        from applock.camera_guard import (
+            CameraAccessEvent,
+            CameraPrivacyGuard,
+            _is_browser_capture_cmd,
+            scan_active_browser_camera_consumers,
+        )
+
+        self.assertTrue(_is_browser_capture_cmd(
+            r'"chrome.exe" --type=utility --utility-sub-type=video_capture.mojom.VideoCaptureService'
+        ))
+        self.assertFalse(_is_browser_capture_cmd(
+            r'"chrome.exe" --type=renderer --video-capture-use-gpu-memory-buffer'
+        ))
+        self.assertFalse(_is_browser_capture_cmd(
+            r'"chrome.exe" --type=utility --utility-sub-type=audio.mojom.AudioService'
+        ))
+
+        prev_ctx = {999: 100}
+        self.assertEqual(scan_active_browser_camera_consumers(os.getpid(), prev_ctx, frameserver_active=False), [])
+        self.assertEqual(prev_ctx, {})
+
+        events: list[CameraAccessEvent] = []
+        cg = CameraPrivacyGuard(
+            store=self.store,
+            is_guard_enabled=lambda: True,
+            on_permission_required=lambda evt: events.append(evt),
+        )
+        chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        norm_chrome = normalize_exe_path(chrome_exe)
+        browser_hit = (norm_chrome, "Google Chrome", chrome_exe, False, {55123}, {55123})
+
+        with (
+            patch.object(cg_mod, "_is_frameserver_running", return_value=True),
+            patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
+            patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
+            patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
+            patch.object(cg_mod, "_suspend_pid", return_value=True),
+            patch.object(cg_mod, "_kill_camera_event", create=True),
+        ):
+            cg._poll_once()
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].app_key, norm_chrome)
+        self.assertEqual(events[0].capture_pids, {55123})
+        self.assertEqual(events[0].suspended_pids, {55123})
+
+        # Denying once triggers 2.5s auto-kill protection against immediate getUserMedia retry
+        with patch.object(cg, "_kill_camera_event") as m_kill:
+            cg.resolve_deny(norm_chrome, deny_always=False)
+            self.assertEqual(m_kill.call_count, 1)
+            with (
+                patch.object(cg_mod, "_is_frameserver_running", return_value=True),
+                patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
+                patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
+                patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
+            ):
+                cg._poll_once()
+            self.assertEqual(m_kill.call_count, 2)
+            self.assertEqual(len(events), 1)  # Auto-killed without re-spamming prompt
+
     def _drive_cam_dialog(self, root: tk.Tk) -> None:
         for w in root.winfo_children():
             if isinstance(w, tk.Toplevel):

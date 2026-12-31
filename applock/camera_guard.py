@@ -198,6 +198,93 @@ def scan_active_webcam_consumers() -> list[tuple[str, str, str, bool]]:
     return active
 
 
+def _is_frameserver_running() -> bool:
+    """Return True if Windows Camera Frame Server service is currently active."""
+    if os.name != "nt":
+        return False
+    try:
+        return psutil.win_service_get("FrameServer").status() == "running"
+    except Exception:
+        return False
+
+
+def _is_browser_capture_cmd(cmd: str) -> bool:
+    low = (cmd or "").lower()
+    return "video_capture" in low or ("--type=utility" in low and "capture" in low)
+
+
+def scan_active_browser_camera_consumers(
+    own_pid: int,
+    prev_ctx: dict[int, int],
+    frameserver_active: Optional[bool] = None,
+) -> list[tuple[str, str, str, bool, set[int], set[int]]]:
+    """Detect browsers (Chrome/Edge/Brave/Comet) actively streaming webcam via VideoCaptureService.
+
+    Requires Windows FrameServer running + active context-switch pumping on the utility
+    video_capture process so idle preloaded VideoCaptureService processes never false-trigger.
+    """
+    if os.name != "nt":
+        return []
+    if frameserver_active is None:
+        frameserver_active = _is_frameserver_running()
+    if not frameserver_active:
+        prev_ctx.clear()
+        return []
+    if _kernel32 is None:
+        return []
+
+    snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == -1 or not snap:
+        return []
+
+    browser_pids: list[tuple[int, str]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        ok = _kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            pid = int(pe.th32ProcessID)
+            if pid > 4 and pid != own_pid:
+                name = pe.szExeFile.lower()
+                if name in BROWSER_EXE_BASES:
+                    browser_pids.append((pid, name))
+            ok = _kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        _kernel32.CloseHandle(snap)
+
+    seen_vcs_pids: set[int] = set()
+    active_by_key: dict[str, tuple[str, str, bool, set[int], set[int]]] = {}
+    for pid, _name in browser_pids:
+        cmd = _query_cmdline_fast(pid) or ""
+        if not _is_browser_capture_cmd(cmd):
+            continue
+        seen_vcs_pids.add(pid)
+        try:
+            proc = psutil.Process(pid)
+            ctx = proc.num_ctx_switches()
+            total_ctx = int(ctx.voluntary) + int(ctx.involuntary)
+            prev = prev_ctx.get(pid)
+            prev_ctx[pid] = total_ctx
+            delta = (total_ctx - prev) if prev is not None else 0
+            newly_spawned = (prev is None) and ((time.time() - proc.create_time()) < 2.5)
+            if delta >= 4 or newly_spawned:
+                exe = proc.exe() or _query_exe_fast(pid) or _name
+                app_key = normalize_exe_path(exe)
+                label = _friendly_camera_name(app_key, exe, False)
+                if app_key not in active_by_key:
+                    active_by_key[app_key] = (label, exe, False, set(), set())
+                active_by_key[app_key][3].add(pid)
+                active_by_key[app_key][4].add(pid)
+        except Exception:
+            pass
+
+    for old_pid in list(prev_ctx):
+        if old_pid not in seen_vcs_pids:
+            prev_ctx.pop(old_pid, None)
+
+    return [(k, v[0], v[1], v[2], v[3], v[4]) for k, v in active_by_key.items()]
+
+
 def scan_live_camera_processes(
     own_pid: int,
     check_dlls: bool = False,
@@ -305,8 +392,8 @@ def _find_pids_for_consumer(
 
         all_pids.add(pid)
         if base_target in BROWSER_EXE_BASES:
-            cmd = (_query_cmdline_fast(pid) or "").lower()
-            if "video_capture" in cmd or "audioservice" in cmd or ("--type=utility" in cmd and "capture" in cmd):
+            cmd = _query_cmdline_fast(pid) or ""
+            if _is_browser_capture_cmd(cmd):
                 capture_pids.add(pid)
 
     return all_pids, capture_pids
@@ -356,6 +443,7 @@ class CameraPrivacyGuard:
         self._recently_denied: dict[str, float] = {}
         self._pending: dict[str, CameraAccessEvent] = {}
         self._checked_idle_pids: set[int] = set()
+        self._browser_ctx_prev: dict[int, int] = {}
 
     def start(self) -> None:
         if self._running:
@@ -478,8 +566,9 @@ class CameraPrivacyGuard:
             return
 
         self._poll_count += 1
+        frameserver_active = _is_frameserver_running()
         check_consent = (self._poll_count % 3 == 1)
-        check_dlls = (self._poll_count % 6 == 1)
+        check_dlls = frameserver_active or (self._poll_count % 6 == 1)
         if len(self._checked_idle_pids) > 500:
             self._checked_idle_pids = {p for p in self._checked_idle_pids if psutil.pid_exists(p)}
 
@@ -489,6 +578,20 @@ class CameraPrivacyGuard:
                 pids, cap_pids = _find_pids_for_consumer(app_key, exe_path, is_pkg, self._own_pid)
                 if pids:
                     candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
+
+        if frameserver_active:
+            for app_key, label, exe_path, is_pkg, pids, cap_pids in scan_active_browser_camera_consumers(
+                self._own_pid,
+                self._browser_ctx_prev,
+                frameserver_active=True,
+            ):
+                if app_key not in candidates:
+                    candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
+                else:
+                    candidates[app_key][3].update(pids)
+                    candidates[app_key][4].update(cap_pids)
+        else:
+            self._browser_ctx_prev.clear()
 
         for app_key, label, exe_path, is_pkg, pids in scan_live_camera_processes(
             self._own_pid,
@@ -518,8 +621,9 @@ class CameraPrivacyGuard:
             if self._is_exempt(app_key, exe_path, is_packaged):
                 continue
             with self._lock:
-                if app_key in self._session_allowed or app_key in self._pending or app_key in self._recently_denied:
+                if app_key in self._session_allowed or app_key in self._pending:
                     continue
+                recently_denied = app_key in self._recently_denied
 
             if not is_packaged and os.path.basename(exe_path).lower() in ("python.exe", "pythonw.exe"):
                 pids = {
@@ -549,9 +653,10 @@ class CameraPrivacyGuard:
                 relaunch_uri=relaunch_uri,
             )
 
-            if self.store.is_camera_blocked(app_key):
+            if self.store.is_camera_blocked(app_key) or recently_denied:
                 self._kill_camera_event(evt)
-                self.store.log_event("camera_blocked_always", "camera", display_name, "auto_denied")
+                if self.store.is_camera_blocked(app_key):
+                    self.store.log_event("camera_blocked_always", "camera", display_name, "auto_denied")
                 continue
 
             if is_dedicated:
