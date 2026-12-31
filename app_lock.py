@@ -144,8 +144,13 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
         auto_start_camera=bool(store.get_setting("auto_start_camera", True)),
         on_reset_password=_make_rule_reset_cb(store, rule),
         use_shield=False,
+        target_kind=kind,
     )
     method = dlg.wait_modal()
+    if method and store.count_unseen_intruders() > 0:
+        from applock.ui import IntruderAlertDialog
+        send_ipc_command(store.ipc_secret, {"cmd": "notify_intruders"})
+        IntruderAlertDialog(root, store, unseen_only=True, modal=True)
     root.destroy()
 
     if not method:
@@ -187,8 +192,13 @@ def _run_ifeo_gate(store: ConfigStore, target_exe: str, extra_args: list[str]) -
         auto_start_camera=bool(store.get_setting("auto_start_camera", True)),
         on_reset_password=_make_rule_reset_cb(store, rule),
         use_shield=False,
+        target_kind="app",
     )
     method = dlg.wait_modal()
+    if method and store.count_unseen_intruders() > 0:
+        from applock.ui import IntruderAlertDialog
+        send_ipc_command(store.ipc_secret, {"cmd": "notify_intruders"})
+        IntruderAlertDialog(root, store, unseen_only=True, modal=True)
     root.destroy()
 
     if not method:
@@ -236,6 +246,7 @@ class AppLockController:
         self._queued_sids: set[str] = set()
         self._active_prompt_sid: Optional[str] = None
         self._dashboard: Optional[DashboardWindow] = None
+        self._intruder_dlg = None
         self._master_prompt_open = False
         self._exiting = False
 
@@ -293,6 +304,9 @@ class AppLockController:
                 self._ui_queue.put(("launch_app", key))
                 return {"ok": True}
             return {"ok": False, "error": "bad_args"}
+        if cmd == "notify_intruders":
+            self._ui_queue.put(("notify_intruders_balloon",))
+            return {"ok": True}
         return {"ok": False, "error": "unknown_cmd"}
 
     def _require_master_auth(self, action_label: str) -> bool:
@@ -314,6 +328,8 @@ class AppLockController:
                 use_shield=False,
             )
             res = dlg.wait_modal()
+            if res:
+                self.root.after(200, self._maybe_notify_intruders)
             return bool(res)
         finally:
             self._master_prompt_open = False
@@ -407,6 +423,7 @@ class AppLockController:
             self._active_prompt_sid = None
             if method:
                 self.guard.resolve_unlock(session_id, method)
+                self.root.after(220, self._maybe_notify_intruders)
             else:
                 self.guard.resolve_cancel(session_id, "cancelled")
             if self._dashboard and self._dashboard.win.winfo_exists():
@@ -426,6 +443,7 @@ class AppLockController:
             on_reset_password=_make_rule_reset_cb(self.store, rule),
             on_done=_done,
             use_shield=False,
+            target_kind=rule.kind,
         )
 
     def _warm_launch_chrome_picker(self) -> None:
@@ -459,6 +477,7 @@ class AppLockController:
             self.store.log_event("unlocked_prelaunch", kind, rule.display_name, method)
             self.guard.grant_allow_ticket(kind, rule.key, ttl_seconds=15.0)
             _launch_target(kind, rule.exe_path if kind == "app" else rule.key)
+            self.root.after(220, self._maybe_notify_intruders)
 
         LockPromptDialog(
             parent=self.root,
@@ -472,7 +491,25 @@ class AppLockController:
             on_reset_password=_make_rule_reset_cb(self.store, rule),
             on_done=_done,
             use_shield=False,
+            target_kind=kind,
         )
+
+    def _maybe_notify_intruders(self) -> None:
+        self.store.reload()
+        cnt = self.store.count_unseen_intruders()
+        if cnt <= 0:
+            return
+        self.tray.show_notification(
+            "AppLock Intruder Alert",
+            f"{cnt} unrecognized unlock attempt(s) captured while camera was open.",
+        )
+        from applock.ui import IntruderAlertDialog
+        if self._intruder_dlg is None or not self._intruder_dlg.win.winfo_exists():
+            self._intruder_dlg = IntruderAlertDialog(self.root, self.store, unseen_only=True, modal=False)
+        else:
+            self._intruder_dlg.win.lift()
+        if self._dashboard and self._dashboard.win.winfo_exists():
+            self._dashboard.refresh_all()
 
     def _process_queue(self) -> None:
         if self._exiting:
@@ -493,6 +530,13 @@ class AppLockController:
                     self._warm_launch_gate("chrome", item[1])
                 elif kind == "launch_app":
                     self._warm_launch_gate("app", item[1])
+                elif kind == "notify_intruders_balloon":
+                    cnt = self.store.count_unseen_intruders()
+                    if cnt > 0:
+                        self.tray.show_notification(
+                            "AppLock Intruder Alert",
+                            f"{cnt} unrecognized unlock attempt(s) captured.",
+                        )
                 elif kind == "toggle_guard_tray":
                     self._toggle_guard_from_tray()
                 elif kind == "request_exit":

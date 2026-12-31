@@ -48,6 +48,18 @@ def _normalize_frame_bgr(frame: np.ndarray) -> np.ndarray:
     return frame
 
 
+def is_camera_shutter_open(frame: Optional[np.ndarray]) -> bool:
+    """Return False if camera privacy shutter is closed, covered, or returning a dead uniform frame."""
+    if frame is None or frame.size == 0:
+        return False
+    bgr = _normalize_frame_bgr(frame)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    mean_val = float(np.mean(gray))
+    std_val = float(np.std(gray))
+    # Closed shutter / covered lens is dark and uniform (low mean & low contrast)
+    return mean_val >= 14.0 and std_val >= 6.0
+
+
 _CAMERA_LOCK = threading.Lock()
 
 

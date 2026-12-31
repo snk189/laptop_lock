@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import os
 import queue
 import threading
@@ -29,6 +30,7 @@ from .face_auth import (
     FaceEngine,
     LivenessTracker,
     get_face_engine,
+    is_camera_shutter_open,
     list_cameras,
     models_available,
     open_camera,
@@ -476,6 +478,108 @@ class ResetPasswordDialog:
 # Lock Prompt Dialog (Password OR Strict Camera Face ID ONLY — no Hello PIN!)
 # ---------------------------------------------------------------------------
 
+class IntruderAlertDialog:
+    """Shown ONLY to the owner after successful unlock when unrecognized attempt(s) were captured."""
+
+    def __init__(self, parent: tk.Misc, store: ConfigStore, unseen_only: bool = True, modal: bool = False):
+        self.store = store
+        self.alerts = store.list_intruder_alerts(unseen_only=unseen_only)
+        if not self.alerts and unseen_only:
+            self.alerts = store.list_intruder_alerts(unseen_only=False)
+        self.idx = 0
+        self._photo_ref = None
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("AppLock Guard — Intruder Alert")
+        self.win.configure(bg=BG)
+        self.win.resizable(False, False)
+        self.win.attributes("-topmost", True)
+        self.win.protocol("WM_DELETE_WINDOW", self._mark_seen_and_close)
+
+        card = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=DANGER)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        brow = tk.Frame(card, bg=SURFACE)
+        brow.pack(side="bottom", fill="x", padx=18, pady=(8, 14))
+        _btn(brow, "< Prev", self._prev, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
+        _btn(brow, "Next >", self._next, bg=SURFACE_ALT, hover="#283548").pack(side="left", padx=(0, 6))
+        _btn(brow, "Delete", self._delete_cur, bg=DANGER, hover="#dc2626").pack(side="left", padx=(0, 6))
+        _btn(brow, "Acknowledge & Close", self._mark_seen_and_close, bg=SUCCESS, hover="#059669", bold=True).pack(side="right")
+
+        unseen_cnt = store.count_unseen_intruders()
+        hdr_txt = f"INTRUDER ALERT — {unseen_cnt} Unrecognized Attempt(s)" if unseen_cnt else "Captured Intruder History"
+        tk.Label(card, text=hdr_txt, bg=SURFACE, fg=DANGER if unseen_cnt else WARNING, font=(FONT, 12, "bold")).pack(pady=(14, 2))
+        self._meta_lbl = tk.Label(card, text="", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9), wraplength=440)
+        self._meta_lbl.pack(pady=(0, 8), padx=16)
+
+        self._img_box = tk.Frame(card, bg="#0a0e17", width=400, height=280, highlightthickness=1, highlightbackground=BORDER)
+        self._img_box.pack(padx=18, pady=(0, 8))
+        self._img_box.pack_propagate(False)
+        self._img_lbl = tk.Label(self._img_box, text="No intruder captures stored.", bg="#0a0e17", fg=TEXT_MUTED, font=(FONT, 9))
+        self._img_lbl.pack(fill="both", expand=True)
+
+        self._render_current()
+        _autosize_and_center(self.win, 480, 460)
+        self.win.after(40, lambda: _force_foreground_focus(self.win))
+        if modal:
+            self.win.grab_set()
+            parent.wait_window(self.win)
+
+    def _render_current(self) -> None:
+        if not self.alerts:
+            self._meta_lbl.config(text="No intruder snapshots.")
+            self._img_lbl.config(image="", text="No intruder captures stored.")
+            return
+        self.idx = max(0, min(self.idx, len(self.alerts) - 1))
+        a = self.alerts[self.idx]
+        face_txt = "Unrecognized face detected" if a.get("face_detected") else "Camera unobstructed (no match in 5s)"
+        new_txt = "NEW • " if not a.get("seen") else ""
+        self._meta_lbl.config(
+            text=f"[{self.idx + 1}/{len(self.alerts)}] {new_txt}{a.get('ts', '')}\nTarget: {a.get('target', '')} ({face_txt})"
+        )
+        raw = self.store.load_intruder_image_bytes(a.get("id", ""))
+        if raw:
+            try:
+                im = Image.open(io.BytesIO(raw))
+                im.thumbnail((400, 280), Image.Resampling.LANCZOS)
+                self._photo_ref = ImageTk.PhotoImage(im)
+                self._img_lbl.config(image=self._photo_ref, text="")
+                return
+            except Exception:
+                pass
+        self._img_lbl.config(image="", text="(Could not decrypt snapshot)")
+
+    def _prev(self) -> None:
+        if self.alerts:
+            self.idx = (self.idx - 1) % len(self.alerts)
+            self._render_current()
+
+    def _next(self) -> None:
+        if self.alerts:
+            self.idx = (self.idx + 1) % len(self.alerts)
+            self._render_current()
+
+    def _delete_cur(self) -> None:
+        if not self.alerts:
+            return
+        cur = self.alerts.pop(self.idx)
+        self.store.delete_intruder_alert(cur.get("id", ""))
+        if self.idx >= len(self.alerts):
+            self.idx = max(0, len(self.alerts) - 1)
+        self._render_current()
+
+    def _mark_seen_and_close(self) -> None:
+        self.store.mark_all_intruders_seen()
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
 class LockPromptDialog:
     """Topmost unlock prompt with full-screen ShieldOverlay & Win32 OS focus locking."""
 
@@ -492,10 +596,12 @@ class LockPromptDialog:
         on_reset_password: Optional[Callable[[str], None]] = None,
         on_done: Optional[Callable[[Optional[str]], None]] = None,
         use_shield: bool = True,
+        target_kind: str = "app",
     ):
         self.parent = parent
         self.store = store
         self.title_label = title_label
+        self.target_kind = target_kind
         self.rate_key = rate_key
         self.verify_password_fn = verify_password_fn
         self.on_reset_password = on_reset_password
@@ -730,6 +836,11 @@ class LockPromptDialog:
             tracker = LivenessTracker(mode=live_mode)
             start = time.monotonic()
             pending_frame = first_frame
+            intruder_enabled = bool(self.store.get_setting("intruder_capture_enabled", True))
+            intruder_delay = max(2.0, float(self.store.get_setting("intruder_delay_seconds", 5.0)))
+            intruder_saved = False
+            best_intruder_frame: Optional[np.ndarray] = None
+            best_face_detected = False
             try:
                 while not self._cam_stop.is_set() and (time.monotonic() - start) < 35.0:
                     if pending_frame is not None:
@@ -749,6 +860,39 @@ class LockPromptDialog:
                     if verified:
                         self._push_cam(("verified",))
                         return
+
+                    # Track best open-shutter frame and silently capture after 5s if unrecognized
+                    if intruder_enabled and not intruder_saved:
+                        if is_camera_shutter_open(frame):
+                            if obs.detected:
+                                best_intruder_frame = frame.copy()
+                                best_face_detected = True
+                            elif best_intruder_frame is None and not best_face_detected:
+                                best_intruder_frame = frame.copy()
+
+                        if (time.monotonic() - start) >= intruder_delay and best_intruder_frame is not None:
+                            if is_camera_shutter_open(best_intruder_frame):
+                                try:
+                                    ok_enc, buf = cv2.imencode(
+                                        ".jpg", best_intruder_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85]
+                                    )
+                                    if ok_enc:
+                                        self.store.save_intruder_capture(
+                                            buf.tobytes(),
+                                            self.title_label,
+                                            self.target_kind,
+                                            best_face_detected,
+                                        )
+                                        self.store.log_event(
+                                            "intruder_captured",
+                                            self.target_kind,
+                                            self.title_label,
+                                            "face" if best_face_detected else "camera_open",
+                                        )
+                                except Exception:
+                                    pass
+                            intruder_saved = True  # Attempt once silently per lock session
+
                     time.sleep(0.015)
                 if not self._cam_stop.is_set():
                     self._push_cam(("timeout", "Camera scan timed out. Try again or enter password."))
@@ -1734,6 +1878,20 @@ class DashboardWindow:
             font=(FONT, 9),
         ).pack(anchor="w", padx=14, pady=2)
 
+        self._intruder_var = tk.BooleanVar(value=bool(self.store.get_setting("intruder_capture_enabled", True)))
+        tk.Checkbutton(
+            scard,
+            text="Silently capture encrypted intruder snapshot if unrecognized after 5s (when camera shutter is open)",
+            variable=self._intruder_var,
+            command=lambda: self.store.update_settings({"intruder_capture_enabled": bool(self._intruder_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
         self._autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         tk.Checkbutton(
             scard,
@@ -1782,9 +1940,11 @@ class DashboardWindow:
     def _build_log_tab(self) -> None:
         top = tk.Frame(self._tab_log, bg=BG)
         top.pack(fill="x", padx=4, pady=(12, 8))
-        tk.Label(top, text="Encrypted activity log (recent lock, unlock, reset, and blocked attempts)", bg=BG, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
+        tk.Label(top, text="Encrypted activity log (recent lock, unlock, reset, and intruder events)", bg=BG, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left")
         _btn(top, "Clear Log", self._clear_log, bg=SURFACE_ALT, hover="#283548").pack(side="right", padx=(6, 0))
-        _btn(top, "Refresh", self._refresh_log, bg=SURFACE_ALT, hover="#283548").pack(side="right")
+        _btn(top, "Refresh", self._refresh_log, bg=SURFACE_ALT, hover="#283548").pack(side="right", padx=(6, 0))
+        self._intruder_tab_btn = _btn(top, "Intruder Captures", self._open_intruder_viewer, bg=WARNING, fg="#0b1120", hover="#d97706", bold=True)
+        self._intruder_tab_btn.pack(side="right")
 
         cols = ("ts", "event", "kind", "target", "method")
         self._log_tree = ttk.Treeview(self._tab_log, columns=cols, show="headings", height=16)
@@ -1866,10 +2026,19 @@ class DashboardWindow:
             self._sec_q_lbl.config(text="Security Question: Not configured yet (recommended for password recovery)", fg=WARNING)
 
     def _refresh_log(self) -> None:
+        if hasattr(self, "_intruder_tab_btn"):
+            unseen = self.store.count_unseen_intruders()
+            total = len(self.store.list_intruder_alerts())
+            txt = f"Intruder Captures ({unseen} new / {total})" if unseen else f"Intruder Captures ({total})"
+            self._intruder_tab_btn.config(text=txt)
         for i in self._log_tree.get_children():
             self._log_tree.delete(i)
         for row in self.store.read_audit_log(120):
             self._log_tree.insert("", "end", values=(row.get("ts", ""), row.get("event", ""), row.get("kind", ""), row.get("target", ""), row.get("method", "")))
+
+    def _open_intruder_viewer(self) -> None:
+        IntruderAlertDialog(self.win, self.store, unseen_only=False)
+        self._refresh_log()
 
     def _do_lock_all(self) -> None:
         self.on_lock_all()

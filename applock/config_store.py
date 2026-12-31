@@ -27,6 +27,7 @@ AUDIT_FILE = DATA_DIR / "audit.enc"
 _MAGIC_V2 = b"APLK2"
 _AAD_CONFIG = b"AppLockGuard::Config::v2"
 _AAD_AUDIT = b"AppLockGuard::Audit::v2"
+_AAD_INTRUDER = b"AppLockGuard::Intruder::v2"
 
 DEFAULT_SECURITY_QUESTIONS = [
     "What was the name of your first pet?",
@@ -56,9 +57,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "strict_background_guard": True,  # True = lock when opening/reopening after exit; False = shortcuts & Lock All only
         "max_failed_attempts": 5,
         "lock_all_hotkey": "Ctrl+Alt+L",
+        "intruder_capture_enabled": True,
+        "intruder_delay_seconds": 5.0,
     },
     # Encoded SFace 128-d L2-normalized embeddings (no raw photos stored)
     "face_embeddings": [],
+    # Encrypted intruder alert metadata (images stored as AES-256-GCM .enc blobs)
+    "intruder_alerts": [],
     # profile_dir -> {display_name, password_hash, enabled, allow_face_id, allow_master_fallback}
     "chrome_profiles": {},
     # normalized_exe_path -> {display_name, exe_path, password_hash, enabled, allow_face_id, allow_master_fallback}
@@ -595,3 +600,107 @@ class ConfigStore:
                     self.audit_path.unlink()
             except Exception:
                 pass
+
+    # --- Encrypted Intruder Snapshots (AES-256-GCM) ---
+    @property
+    def intruders_dir(self) -> Path:
+        return self.path.parent / "intruders"
+
+    def save_intruder_capture(
+        self,
+        jpg_bytes: bytes,
+        target_name: str,
+        target_kind: str,
+        face_detected: bool,
+    ) -> str:
+        """Encrypt and store an intruder JPEG snapshot without touching plaintext disk."""
+        entry_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}"
+        enc_file = self.intruders_dir / f"{entry_id}.enc"
+        with self._lock:
+            self.intruders_dir.mkdir(parents=True, exist_ok=True)
+            enc_blob = _aead_encrypt(self._aes_key, jpg_bytes, _AAD_INTRUDER)
+            tmp = enc_file.with_suffix(".enc.tmp")
+            tmp.write_bytes(enc_blob)
+            os.replace(tmp, enc_file)
+
+            alerts = list(self._data.get("intruder_alerts", []))
+            alerts.append({
+                "id": entry_id,
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "target": target_name,
+                "kind": target_kind,
+                "face_detected": bool(face_detected),
+                "seen": False,
+                "file": enc_file.name,
+            })
+            # Cap stored alerts at 30 and delete older encrypted blobs
+            while len(alerts) > 30:
+                old = alerts.pop(0)
+                try:
+                    (self.intruders_dir / old.get("file", "")).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            self._data["intruder_alerts"] = alerts
+            self.save()
+        return entry_id
+
+    def load_intruder_image_bytes(self, entry_id: str) -> Optional[bytes]:
+        with self._lock:
+            alerts = self._data.get("intruder_alerts", [])
+            item = next((a for a in alerts if a.get("id") == entry_id), None)
+            if not item:
+                return None
+            fpath = self.intruders_dir / str(item.get("file", ""))
+        if not fpath.is_file():
+            return None
+        try:
+            return _aead_decrypt(self._aes_key, fpath.read_bytes(), _AAD_INTRUDER)
+        except Exception:
+            return None
+
+    def list_intruder_alerts(self, unseen_only: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            alerts = [dict(a) for a in self._data.get("intruder_alerts", [])]
+        if unseen_only:
+            alerts = [a for a in alerts if not a.get("seen", False)]
+        return list(reversed(alerts))
+
+    def count_unseen_intruders(self) -> int:
+        with self._lock:
+            return sum(1 for a in self._data.get("intruder_alerts", []) if not a.get("seen", False))
+
+    def mark_all_intruders_seen(self) -> None:
+        with self._lock:
+            alerts = self._data.get("intruder_alerts", [])
+            changed = False
+            for a in alerts:
+                if not a.get("seen", False):
+                    a["seen"] = True
+                    changed = True
+            if changed:
+                self.save()
+
+    def delete_intruder_alert(self, entry_id: str) -> None:
+        with self._lock:
+            alerts = list(self._data.get("intruder_alerts", []))
+            kept = []
+            for a in alerts:
+                if a.get("id") == entry_id:
+                    try:
+                        (self.intruders_dir / str(a.get("file", ""))).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                else:
+                    kept.append(a)
+            self._data["intruder_alerts"] = kept
+            self.save()
+
+    def clear_all_intruders(self) -> None:
+        with self._lock:
+            for a in self._data.get("intruder_alerts", []):
+                try:
+                    (self.intruders_dir / str(a.get("file", ""))).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            self._data["intruder_alerts"] = []
+            self.save()

@@ -491,6 +491,50 @@ class TestIntegrationPipeline(unittest.TestCase):
                 exe = os.path.basename(psutil.Process(pid).exe()).lower()
                 self.assertEqual(exe, "chrome.exe", f"Non-chrome process {exe} poisoned {sid}!")
 
+    def test_12_intruder_shutter_check_encryption_and_alert_dialog(self) -> None:
+        """Verify closed-shutter rejection, AES-256-GCM encrypted intruder capture, and owner notification dialog."""
+        import cv2
+        import numpy as np
+        from applock.face_auth import is_camera_shutter_open
+        from applock.ui import IntruderAlertDialog
+
+        # Closed shutter (black) and uniform covered frame must be rejected
+        self.assertFalse(is_camera_shutter_open(np.zeros((120, 160, 3), dtype=np.uint8)))
+        self.assertFalse(is_camera_shutter_open(np.full((120, 160, 3), 80, dtype=np.uint8)))
+
+        # Open lit textured scene must pass shutter check
+        rng = np.random.default_rng(42)
+        lit = rng.integers(40, 220, size=(120, 160, 3), dtype=np.uint8)
+        self.assertTrue(is_camera_shutter_open(lit))
+
+        ok, buf = cv2.imencode(".jpg", lit)
+        self.assertTrue(ok)
+        jpg_bytes = buf.tobytes()
+        entry_id = self.store.save_intruder_capture(jpg_bytes, "Chrome: RVCE", "chrome", True)
+        self.assertEqual(self.store.count_unseen_intruders(), 1)
+
+        # Stored blob on disk must be AES-256-GCM encrypted (APLK2 header, no raw JPEG SOI marker!)
+        enc_path = self.store.intruders_dir / f"{entry_id}.enc"
+        self.assertTrue(enc_path.is_file())
+        raw_blob = enc_path.read_bytes()
+        self.assertTrue(raw_blob.startswith(b"APLK2"))
+        self.assertNotEqual(raw_blob[:2], b"\xff\xd8")
+
+        # Decrypted bytes match exact JPEG
+        self.assertEqual(self.store.load_intruder_image_bytes(entry_id), jpg_bytes)
+
+        # Owner IntruderAlertDialog renders and marks seen on acknowledge
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            dlg = IntruderAlertDialog(root, self.store, unseen_only=True, modal=False)
+            dlg.win.update_idletasks()
+            self.assertEqual(len(dlg.alerts), 1)
+            dlg._mark_seen_and_close()
+            self.assertEqual(self.store.count_unseen_intruders(), 0)
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

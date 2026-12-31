@@ -95,6 +95,28 @@ class TrayIcon:
     def refresh_status(self) -> None:
         self._update_icon()
 
+    def show_notification(self, title: str, message: str) -> None:
+        """Display a Windows system-tray balloon notification."""
+        if not self._hwnd:
+            return
+        try:
+            hicon = win32gui.LoadIcon(0, win32con.IDI_WARNING)
+            nid = (
+                self._hwnd,
+                1,
+                win32gui.NIF_INFO,
+                0,
+                hicon,
+                "",
+                message[:255],
+                10,
+                title[:63],
+                win32gui.NIIF_WARNING,
+            )
+            win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, nid)
+        except Exception:
+            pass
+
     def set_hotkey(self, hotkey_name: str) -> None:
         if hotkey_name in HOTKEY_OPTIONS:
             self.hotkey_name = hotkey_name
