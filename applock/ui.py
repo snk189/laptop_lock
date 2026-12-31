@@ -31,6 +31,7 @@ from .face_auth import (
     list_cameras,
     models_available,
     open_camera,
+    open_camera_with_frame,
 )
 from .guard import PROTECTED_EXE_NAMES
 from .ifeo import (
@@ -658,35 +659,58 @@ class LockPromptDialog:
         cam_idx = int(self.store.get_setting("camera_index", 0))
         threshold = float(self.store.get_setting("face_threshold", 0.42))
         require_live = bool(self.store.get_setting("require_liveness", True))
-        live_mode = str(self.store.get_setting("liveness_mode", "blink_or_turn")) if require_live else "off"
+        live_mode = str(self.store.get_setting("liveness_mode", "motion")) if require_live else "off"
         gallery = self.store.get_face_embeddings()
 
-        try:
-            engine = get_face_engine()
-        except Exception as exc:
-            self._push_cam(("error", str(exc)))
-            return
+        # Load/fetch cached FaceEngine while opening camera fast!
+        engine_holder: list = []
+        engine_err: list = []
 
-        cap = open_camera(cam_idx)
+        def _load_eng():
+            try:
+                engine_holder.append(get_face_engine())
+            except Exception as exc:
+                engine_err.append(str(exc))
+
+        t_eng = threading.Thread(target=_load_eng, daemon=True)
+        t_eng.start()
+
+        cap, first_frame = open_camera_with_frame(cam_idx)
         if cap is None:
-            for alt in range(4):
+            for alt in range(3):
                 if alt == cam_idx:
                     continue
-                cap = open_camera(alt)
+                cap, first_frame = open_camera_with_frame(alt)
                 if cap is not None:
                     break
         if cap is None:
             self._push_cam(("error", "Could not access camera. Check permissions or use password."))
             return
 
+        # Show first frame immediately before waiting on embedding if needed
+        if first_frame is not None:
+            self._push_cam(("frame", first_frame, None, "Scanning face...", 0.0, False))
+
+        t_eng.join(timeout=5.0)
+        if engine_err or not engine_holder:
+            cap.release()
+            self._push_cam(("error", engine_err[0] if engine_err else "Face engine load failed"))
+            return
+        engine = engine_holder[0]
+
         tracker = LivenessTracker(mode=live_mode)
         start = time.monotonic()
+        pending_frame = first_frame
         try:
             while not self._cam_stop.is_set() and (time.monotonic() - start) < 35.0:
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    time.sleep(0.03)
-                    continue
+                if pending_frame is not None:
+                    frame = pending_frame
+                    pending_frame = None
+                else:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        time.sleep(0.02)
+                        continue
                 obs = engine.observe(frame, compute_embedding=True)
                 is_match, sim = (False, 0.0)
                 if obs.detected and obs.embedding is not None:
@@ -696,7 +720,7 @@ class LockPromptDialog:
                 if verified:
                     self._push_cam(("verified",))
                     return
-                time.sleep(0.035)
+                time.sleep(0.015)
             if not self._cam_stop.is_set():
                 self._push_cam(("timeout", "Camera scan timed out. Try again or enter password."))
         finally:
@@ -1493,8 +1517,8 @@ class DashboardWindow:
             command=lambda v: self.store.update_settings({"face_threshold": float(v)}),
         ).pack(side="left", padx=10)
         tk.Label(srow1, text="Liveness:", bg=SURFACE, fg=TEXT_MUTED, font=(FONT, 9)).pack(side="left", padx=(14, 6))
-        self._live_var = tk.StringVar(value=str(self.store.get_setting("liveness_mode", "blink_or_turn")))
-        live_cb = ttk.Combobox(srow1, textvariable=self._live_var, values=["blink_or_turn", "motion", "off"], width=14, state="readonly")
+        self._live_var = tk.StringVar(value=str(self.store.get_setting("liveness_mode", "motion")))
+        live_cb = ttk.Combobox(srow1, textvariable=self._live_var, values=["motion", "blink_or_turn", "off"], width=14, state="readonly")
         live_cb.pack(side="left")
         live_cb.bind("<<ComboboxSelected>>", lambda _e: self.store.update_settings({
             "liveness_mode": self._live_var.get(),

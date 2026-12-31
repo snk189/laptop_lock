@@ -48,18 +48,29 @@ def _normalize_frame_bgr(frame: np.ndarray) -> np.ndarray:
     return frame
 
 
-def open_camera(index: int = 0) -> Optional[cv2.VideoCapture]:
-    """Open a camera device fast (skip slow property renegotiation when default works)."""
-    backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY] if os.name == "nt" else [cv2.CAP_ANY]
-    for backend in backends:
+def open_camera_with_frame(index: int = 0) -> tuple[Optional[cv2.VideoCapture], Optional[np.ndarray]]:
+    """Open camera as fast as possible (MSMF MJPG -> MSMF -> DSHOW) and return (cap, first_frame)."""
+    attempts = (
+        [
+            (cv2.CAP_MSMF, True),
+            (cv2.CAP_MSMF, False),
+            (cv2.CAP_DSHOW, False),
+            (cv2.CAP_ANY, False),
+        ]
+        if os.name == "nt"
+        else [(cv2.CAP_ANY, False)]
+    )
+    mjpg = cv2.VideoWriter_fourcc(*"MJPG")
+    for backend, use_mjpg in attempts:
         cap = None
         try:
             cap = cv2.VideoCapture(index, backend)
             if cap is not None and cap.isOpened():
-                # Only set buffer size/res if frame isn't already usable (avoids ~600ms driver reset)
+                if use_mjpg:
+                    cap.set(cv2.CAP_PROP_FOURCC, mjpg)
                 ok, frame = cap.read()
                 if ok and frame is not None and frame.size > 0:
-                    return cap
+                    return cap, frame
         except Exception:
             pass
         if cap is not None:
@@ -67,7 +78,13 @@ def open_camera(index: int = 0) -> Optional[cv2.VideoCapture]:
                 cap.release()
             except Exception:
                 pass
-    return None
+    return None, None
+
+
+def open_camera(index: int = 0) -> Optional[cv2.VideoCapture]:
+    """Open a camera device and verify it produces frames."""
+    cap, _ = open_camera_with_frame(index)
+    return cap
 
 
 def list_cameras(max_index: int = 4) -> list[int]:
@@ -217,9 +234,9 @@ def get_face_engine() -> FaceEngine:
 
 
 class LivenessTracker:
-    """Tracks live facial movement (subtle head turn/nod or blink) across frames."""
+    """Tracks live facial movement (subtle micro-motion or blink/head turn) across frames."""
 
-    def __init__(self, mode: str = "blink_or_turn"):
+    def __init__(self, mode: str = "motion"):
         self.mode = mode
         self.reset()
 
@@ -267,19 +284,19 @@ class LivenessTracker:
             crop = cv2.resize(crop, (64, 64))
             if self._last_gray_crop is not None:
                 diff = float(np.mean(cv2.absdiff(crop, self._last_gray_crop)))
-                if 1.2 <= diff <= 38.0:
+                if 0.35 <= diff <= 42.0:
                     self._motion_hits += 1
             self._last_gray_crop = crop
 
         if self.mode == "off":
-            if self._matched_frames >= 3:
+            if self._matched_frames >= 2:
                 return True, "Face verified!"
-            return False, "Hold still — verifying..."
+            return False, "Verifying..."
 
         if self.mode == "motion":
-            if self._matched_frames >= 3 and self._motion_hits >= 2:
+            if self._matched_frames >= 2 and self._motion_hits >= 1:
                 return True, "Face verified!"
-            return False, "Hold naturally in front of camera..."
+            return False, "Face matched — verifying live..."
 
         # Default: blink_or_turn
         yaw_span = (max(self._yaws) - min(self._yaws)) if self._yaws else 0.0

@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 import applock.ipc as ipc_mod
 from applock.chrome_utils import discover_chrome_profiles, get_chrome_profile_for_hwnd
 from applock.config_store import ConfigStore, normalize_exe_path
-from applock.face_auth import get_face_engine, open_camera
+from applock.face_auth import get_face_engine, open_camera_with_frame
 from applock.guard import AppLockGuard
 from applock.shortcuts import (
     _create_lnk,
@@ -240,15 +240,13 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertLess(cold_ms, 2000.0)
 
         t2 = time.perf_counter()
-        cap = open_camera(0)
+        cap, frame = open_camera_with_frame(0)
         cam_ms = (time.perf_counter() - t2) * 1000
-        if cap is not None:
+        if cap is not None and frame is not None:
             try:
-                ok, frame = cap.read()
-                self.assertTrue(ok)
                 obs = e1.observe(frame, compute_embedding=False)
                 self.assertIsNotNone(obs)
-                self.assertLess(cam_ms, 2500.0, f"Camera open took too long: {cam_ms:.0f} ms")
+                self.assertLess(cam_ms, 1000.0, f"Camera open took too long: {cam_ms:.0f} ms")
             finally:
                 cap.release()
 

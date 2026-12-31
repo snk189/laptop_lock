@@ -19,7 +19,6 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
 from collections import deque
 from pathlib import Path
 from typing import Callable, Optional
@@ -29,20 +28,8 @@ if str(APP_ENTRY.parent) not in sys.path:
     sys.path.insert(0, str(APP_ENTRY.parent))
 
 from applock import APP_NAME
-from applock.chrome_utils import launch_chrome_profile
 from applock.config_store import ConfigStore, LockRule, normalize_exe_path
-from applock.face_auth import get_face_engine, models_available
-from applock.guard import AppLockGuard
-from applock.ifeo import launch_bypassing_ifeo
 from applock.ipc import IPCServer, send_ipc_command
-from applock.tray import TrayIcon
-from applock.ui import (
-    ChromeProfileGateDialog,
-    DashboardWindow,
-    FirstRunWizard,
-    LockPromptDialog,
-    enable_dpi_awareness,
-)
 
 
 def _pythonw_exe() -> str:
@@ -95,6 +82,8 @@ def _make_rule_reset_cb(store: ConfigStore, rule: LockRule) -> Callable[[str], N
 
 
 def _run_chrome_picker_gate(store: ConfigStore) -> int:
+    import tkinter as tk
+    from applock.ui import ChromeProfileGateDialog, FirstRunWizard, enable_dpi_awareness
     enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
@@ -115,6 +104,8 @@ def _run_chrome_picker_gate(store: ConfigStore) -> int:
 
 def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
     """Prompt BEFORE launching Chrome profile or app executable."""
+    import tkinter as tk
+    from applock.ui import FirstRunWizard, LockPromptDialog, enable_dpi_awareness
     enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
@@ -152,7 +143,7 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
         allow_face_id=rule.allow_face_id,
         auto_start_camera=bool(store.get_setting("auto_start_camera", True)),
         on_reset_password=_make_rule_reset_cb(store, rule),
-        use_shield=True,
+        use_shield=False,
     )
     method = dlg.wait_modal()
     root.destroy()
@@ -169,6 +160,7 @@ def _run_prelaunch_gate(store: ConfigStore, kind: str, target: str) -> int:
 
 def _run_ifeo_gate(store: ConfigStore, target_exe: str, extra_args: list[str]) -> int:
     """Called directly by Windows kernel via IFEO Debugger BEFORE target_exe starts executing."""
+    from applock.ifeo import launch_bypassing_ifeo
     norm = normalize_exe_path(target_exe)
     rule = store.get_app_rule(norm)
 
@@ -178,6 +170,8 @@ def _run_ifeo_gate(store: ConfigStore, target_exe: str, extra_args: list[str]) -
         launch_bypassing_ifeo(os.path.abspath(target_exe), extra_args)
         return 0
 
+    import tkinter as tk
+    from applock.ui import LockPromptDialog, enable_dpi_awareness
     enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
@@ -192,7 +186,7 @@ def _run_ifeo_gate(store: ConfigStore, target_exe: str, extra_args: list[str]) -
         allow_face_id=rule.allow_face_id,
         auto_start_camera=bool(store.get_setting("auto_start_camera", True)),
         on_reset_password=_make_rule_reset_cb(store, rule),
-        use_shield=True,
+        use_shield=False,
     )
     method = dlg.wait_modal()
     root.destroy()
@@ -209,8 +203,10 @@ def _run_ifeo_gate(store: ConfigStore, target_exe: str, extra_args: list[str]) -
 
 def _launch_target(kind: str, target: str) -> None:
     if kind == "chrome":
+        from applock.chrome_utils import launch_chrome_profile
         launch_chrome_profile(target)
     else:
+        from applock.ifeo import launch_bypassing_ifeo
         exe = os.path.abspath(target.strip().strip('"'))
         if os.path.isfile(exe):
             try:
@@ -228,6 +224,11 @@ class AppLockController:
     """Owns the Tkinter main loop, background Guard, serial prompt queue, IPC, and tray icon."""
 
     def __init__(self, store: ConfigStore, open_dashboard_on_start: bool = True):
+        import tkinter as tk
+        from applock.guard import AppLockGuard
+        from applock.tray import TrayIcon
+        from applock.ui import enable_dpi_awareness
+
         self.store = store
         self._open_on_start = open_dashboard_on_start
         self._ui_queue: queue.Queue = queue.Queue()
@@ -274,9 +275,25 @@ class AppLockController:
         if cmd == "lock_all":
             self._ui_queue.put(("lock_all",))
             return {"ok": True}
+        if cmd == "launch_chrome_picker":
+            self._ui_queue.put(("launch_chrome_picker",))
+            return {"ok": True}
+        if cmd == "launch_chrome":
+            key = str(payload.get("key", ""))
+            if key:
+                self._ui_queue.put(("launch_chrome", key))
+                return {"ok": True}
+            return {"ok": False, "error": "bad_args"}
+        if cmd == "launch_app":
+            key = str(payload.get("key", ""))
+            if key:
+                self._ui_queue.put(("launch_app", key))
+                return {"ok": True}
+            return {"ok": False, "error": "bad_args"}
         return {"ok": False, "error": "unknown_cmd"}
 
     def _require_master_auth(self, action_label: str) -> bool:
+        from applock.ui import LockPromptDialog
         if self._master_prompt_open:
             return False
         self._master_prompt_open = True
@@ -307,6 +324,7 @@ class AppLockController:
             return
         if not self._require_master_auth("open AppLock Dashboard"):
             return
+        from applock.ui import DashboardWindow
         self._dashboard = DashboardWindow(
             parent=self.root,
             store=self.store,
@@ -387,12 +405,59 @@ class AppLockController:
                 self._dashboard.refresh_all()
             self.root.after(60, self._show_next_prompt)
 
+        from applock.ui import LockPromptDialog
         LockPromptDialog(
             parent=self.root,
             store=self.store,
             title_label=title,
             subtitle=subtitle,
             rate_key=session_id,
+            verify_password_fn=lambda pw: self.store.verify_rule_password(rule, pw),
+            allow_face_id=rule.allow_face_id,
+            auto_start_camera=bool(self.store.get_setting("auto_start_camera", True)),
+            on_reset_password=_make_rule_reset_cb(self.store, rule),
+            on_done=_done,
+            use_shield=False,
+        )
+
+    def _warm_launch_chrome_picker(self) -> None:
+        from applock.ui import ChromeProfileGateDialog
+        picker = ChromeProfileGateDialog(self.root, self.store)
+        pdir = picker.selected_profile_dir
+        if pdir:
+            self._warm_launch_gate("chrome", pdir)
+
+    def _warm_launch_gate(self, kind: str, target: str) -> None:
+        from applock.ui import LockPromptDialog
+        rule: Optional[LockRule] = (
+            self.store.get_chrome_rule(target) if kind == "chrome" else self.store.get_app_rule(target)
+        )
+        if rule is None or not rule.enabled or self.guard.is_session_unlocked(kind, target):
+            self.guard.grant_allow_ticket(kind, target, ttl_seconds=15.0)
+            _launch_target(kind, rule.exe_path if (rule and kind == "app") else target)
+            return
+
+        title = f"Chrome: {rule.display_name}" if kind == "chrome" else rule.display_name
+        subtitle = (
+            f"Profile [{rule.key}] — Camera Face ID or password (no Windows Hello PIN)."
+            if kind == "chrome"
+            else "Camera Face ID or password (no Windows Hello PIN)."
+        )
+
+        def _done(method: Optional[str]) -> None:
+            if not method:
+                self.store.log_event("cancelled_prelaunch", kind, rule.display_name, "")
+                return
+            self.store.log_event("unlocked_prelaunch", kind, rule.display_name, method)
+            self.guard.grant_allow_ticket(kind, rule.key, ttl_seconds=15.0)
+            _launch_target(kind, rule.exe_path if kind == "app" else rule.key)
+
+        LockPromptDialog(
+            parent=self.root,
+            store=self.store,
+            title_label=title,
+            subtitle=subtitle,
+            rate_key=f"{kind}:{rule.key}",
             verify_password_fn=lambda pw: self.store.verify_rule_password(rule, pw),
             allow_face_id=rule.allow_face_id,
             auto_start_camera=bool(self.store.get_setting("auto_start_camera", True)),
@@ -414,6 +479,12 @@ class AppLockController:
                     self._open_dashboard()
                 elif kind == "lock_all":
                     self._lock_all_now()
+                elif kind == "launch_chrome_picker":
+                    self._warm_launch_chrome_picker()
+                elif kind == "launch_chrome":
+                    self._warm_launch_gate("chrome", item[1])
+                elif kind == "launch_app":
+                    self._warm_launch_gate("app", item[1])
                 elif kind == "toggle_guard_tray":
                     self._toggle_guard_from_tray()
                 elif kind == "request_exit":
@@ -424,6 +495,8 @@ class AppLockController:
         self.root.after(35, self._process_queue)
 
     def run(self) -> int:
+        from applock.face_auth import get_face_engine, models_available
+        from applock.ui import FirstRunWizard
         if not self.store.is_initialized:
             wiz = FirstRunWizard(self.root, self.store)
             if not wiz.completed:
@@ -486,11 +559,21 @@ def main() -> int:
         extra = args.ifeo_gate[1:]
         return _run_ifeo_gate(store, target, extra)
     if args.launch_chrome_picker:
+        resp = send_ipc_command(store.ipc_secret, {"cmd": "launch_chrome_picker"})
+        if resp and resp.get("ok"):
+            return 0
         return _run_chrome_picker_gate(store)
     if args.launch_chrome:
+        resp = send_ipc_command(store.ipc_secret, {"cmd": "launch_chrome", "key": args.launch_chrome})
+        if resp and resp.get("ok"):
+            return 0
         return _run_prelaunch_gate(store, "chrome", args.launch_chrome)
     if args.launch_app:
-        return _run_prelaunch_gate(store, "app", normalize_exe_path(args.launch_app))
+        norm_app = normalize_exe_path(args.launch_app)
+        resp = send_ipc_command(store.ipc_secret, {"cmd": "launch_app", "key": norm_app})
+        if resp and resp.get("ok"):
+            return 0
+        return _run_prelaunch_gate(store, "app", norm_app)
 
     if not _acquire_single_instance_mutex():
         if not args.daemon:
