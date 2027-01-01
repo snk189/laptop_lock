@@ -908,7 +908,8 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertEqual(len(events), 0)
 
         # Genuine new FrameServer stream event (101 > 100) + foreground Chrome active VideoCaptureService
-        # terminates ONLY VideoCaptureService and ignores background Comet WM_DEVICECHANGE wakeups!
+        # SUSPENDS ONLY VideoCaptureService (leaving tabs alive and resuming seamlessly on Allow!)
+        # and ignores background Comet WM_DEVICECHANGE wakeups!
         comet_exe = r"C:\Users\RAMAKRISHNA\AppData\Local\Perplexity\Comet\Application\comet.exe"
         norm_comet = normalize_exe_path(comet_exe)
         comet_hit = (norm_comet, "Perplexity Comet", comet_exe, False, {55999}, {55999})
@@ -919,36 +920,27 @@ class TestIntegrationPipeline(unittest.TestCase):
             patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
             patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
             patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit, comet_hit]),
-            patch.object(cg, "_kill_camera_event") as m_kill_init,
+            patch.object(cg_mod, "_suspend_pid", return_value=True) as m_susp_init,
         ):
             cg._poll_once()
 
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].app_key, norm_chrome)
         self.assertEqual(events[0].capture_pids, {55123})
-        self.assertEqual(events[0].suspended_pids, set())
-        self.assertEqual(m_kill_init.call_count, 1)
+        self.assertEqual(events[0].suspended_pids, {55123})
+        self.assertGreaterEqual(m_susp_init.call_count, 1)
 
-        # While pending + AppLock Face ID holds camera, respawned VideoCaptureService (55124) must still be killed!
-        class _FakeVcsProc:
-            def __init__(self):
-                self.killed = False
-            def num_ctx_switches(self):
-                class _C: pass
-                c = _C(); c.voluntary = 200; c.involuntary = 0
-                return c
-            def kill(self):
-                self.killed = True
-        fake_respawn = _FakeVcsProc()
+        # While pending + AppLock Face ID holds camera, newly spawned VideoCaptureService (55124) is suspended cleanly (not killed!)
         with (
             patch.object(cg_mod, "is_applock_using_camera", return_value=True),
             patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=(102, True)),
             patch.object(cg_mod, "_is_frameserver_running", return_value=True),
             patch.object(cg_mod, "_find_pids_for_consumer", return_value=({55124}, {55124})),
-            patch.object(cg_mod.psutil, "Process", return_value=fake_respawn),
+            patch.object(cg_mod, "_suspend_pid", return_value=True) as m_susp_respawn,
         ):
             cg._poll_once()
-        self.assertTrue(fake_respawn.killed)
+        m_susp_respawn.assert_called_with(55124)
+        self.assertIn(55124, events[0].suspended_pids)
         # External high-res event 102 must NOT be swallowed while AppLock holds camera
         self.assertEqual(cg._last_fs_record_id, 101)
 

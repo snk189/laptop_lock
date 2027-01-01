@@ -1862,32 +1862,25 @@ class CameraPermissionDialog:
         with _CAMERA_LOCK:
             if self._cam_stop.is_set():
                 return
-            cap, first_frame = None, None
-            for attempt in range(3):
-                if self._cam_stop.is_set():
-                    return
-                cap, first_frame = open_camera_with_frame(cam_idx)
-                if cap is not None:
-                    # Wait briefly if FrameServer just released a killed requester and emitted a dead black frame
-                    for _ in range(4):
-                        if first_frame is not None and float(first_frame.mean()) >= 2.0:
-                            break
-                        time.sleep(0.05)
-                        ok_r, fr_r = cap.read()
-                        if ok_r and fr_r is not None and fr_r.size > 0:
-                            first_frame = fr_r
+            cap, first_frame = open_camera_with_frame(cam_idx)
+            if cap is not None:
+                # Quick warm read in case FrameServer is still settling; fail fast (<0.3s) to Master Password if exclusive
+                for _ in range(4):
                     if first_frame is not None and float(first_frame.mean()) >= 2.0:
                         break
+                    time.sleep(0.05)
+                    ok_r, fr_r = cap.read()
+                    if ok_r and fr_r is not None and fr_r.size > 0:
+                        first_frame = fr_r
+                if first_frame is None or float(first_frame.mean()) < 2.0:
                     try:
                         cap.release()
                     except Exception:
                         pass
                     cap, first_frame = None, None
-                if attempt < 2:
-                    time.sleep(0.20)
             if cap is None:
                 try:
-                    self._cam_queue.put_nowait(("busy", "Camera held by requesting app — enter Master Password to unlock options."))
+                    self._cam_queue.put_nowait(("busy", "Camera paused/held by requesting app — enter Master Password to Allow / Deny."))
                 except Exception:
                     pass
                 return
