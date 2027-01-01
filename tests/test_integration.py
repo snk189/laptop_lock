@@ -886,7 +886,7 @@ class TestIntegrationPipeline(unittest.TestCase):
             )
 
         events: list[CameraAccessEvent] = []
-        with patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=100):
+        with patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=(100, False)):
             cg = CameraPrivacyGuard(
                 store=self.store,
                 is_guard_enabled=lambda: True,
@@ -899,7 +899,7 @@ class TestIntegrationPipeline(unittest.TestCase):
         # Linger after AppLock Face ID without new FrameServer stream record MUST NOT prompt Chrome
         with (
             patch.object(cg_mod, "_is_frameserver_running", return_value=True),
-            patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=100),
+            patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=(100, False)),
             patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
             patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
             patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
@@ -914,7 +914,7 @@ class TestIntegrationPipeline(unittest.TestCase):
         comet_hit = (norm_comet, "Perplexity Comet", comet_exe, False, {55999}, {55999})
         with (
             patch.object(cg_mod, "_is_frameserver_running", return_value=True),
-            patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=101),
+            patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=(101, True)),
             patch.object(cg_mod, "_foreground_exe_basename", return_value="chrome.exe"),
             patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
             patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
@@ -929,13 +929,36 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertEqual(events[0].suspended_pids, set())
         self.assertEqual(m_kill_init.call_count, 1)
 
-        # Denying once triggers 4s auto-kill protection against immediate getUserMedia retry
+        # While pending + AppLock Face ID holds camera, respawned VideoCaptureService (55124) must still be killed!
+        class _FakeVcsProc:
+            def __init__(self):
+                self.killed = False
+            def num_ctx_switches(self):
+                class _C: pass
+                c = _C(); c.voluntary = 200; c.involuntary = 0
+                return c
+            def kill(self):
+                self.killed = True
+        fake_respawn = _FakeVcsProc()
+        with (
+            patch.object(cg_mod, "is_applock_using_camera", return_value=True),
+            patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=(102, True)),
+            patch.object(cg_mod, "_is_frameserver_running", return_value=True),
+            patch.object(cg_mod, "_find_pids_for_consumer", return_value=({55124}, {55124})),
+            patch.object(cg_mod.psutil, "Process", return_value=fake_respawn),
+        ):
+            cg._poll_once()
+        self.assertTrue(fake_respawn.killed)
+        # External high-res event 102 must NOT be swallowed while AppLock holds camera
+        self.assertEqual(cg._last_fs_record_id, 101)
+
+        # Denying once triggers 8s auto-kill protection against immediate getUserMedia retry
         with patch.object(cg, "_kill_camera_event") as m_kill:
             cg.resolve_deny(norm_chrome, deny_always=False)
             self.assertEqual(m_kill.call_count, 1)
             with (
                 patch.object(cg_mod, "_is_frameserver_running", return_value=True),
-                patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=102),
+                patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=(103, True)),
                 patch.object(cg_mod, "_foreground_exe_basename", return_value="chrome.exe"),
                 patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
                 patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
