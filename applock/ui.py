@@ -1868,9 +1868,23 @@ class CameraPermissionDialog:
                     return
                 cap, first_frame = open_camera_with_frame(cam_idx)
                 if cap is not None:
-                    break
+                    # Wait briefly if FrameServer just released a killed requester and emitted a dead black frame
+                    for _ in range(4):
+                        if first_frame is not None and float(first_frame.mean()) >= 2.0:
+                            break
+                        time.sleep(0.05)
+                        ok_r, fr_r = cap.read()
+                        if ok_r and fr_r is not None and fr_r.size > 0:
+                            first_frame = fr_r
+                    if first_frame is not None and float(first_frame.mean()) >= 2.0:
+                        break
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    cap, first_frame = None, None
                 if attempt < 2:
-                    time.sleep(0.15)
+                    time.sleep(0.20)
             if cap is None:
                 try:
                     self._cam_queue.put_nowait(("busy", "Camera held by requesting app — enter Master Password to unlock options."))

@@ -898,21 +898,22 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertEqual(len(events), 0)
 
         # Genuine new FrameServer stream event (101 > 100) + active VideoCaptureService MUST prompt Chrome
+        # and terminate ONLY VideoCaptureService (leaving tabs alive & freeing hardware camera before Face ID!)
         with (
             patch.object(cg_mod, "_is_frameserver_running", return_value=True),
             patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=101),
             patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
             patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
             patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
-            patch.object(cg_mod, "_suspend_pid", return_value=True),
-            patch.object(cg_mod, "_kill_camera_event", create=True),
+            patch.object(cg, "_kill_camera_event") as m_kill_init,
         ):
             cg._poll_once()
 
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].app_key, norm_chrome)
         self.assertEqual(events[0].capture_pids, {55123})
-        self.assertEqual(events[0].suspended_pids, {55123})
+        self.assertEqual(events[0].suspended_pids, set())
+        self.assertEqual(m_kill_init.call_count, 1)
 
         # Denying once triggers 4s auto-kill protection against immediate getUserMedia retry
         with patch.object(cg, "_kill_camera_event") as m_kill:

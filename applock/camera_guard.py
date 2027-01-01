@@ -237,6 +237,22 @@ def _is_browser_capture_cmd(cmd: str) -> bool:
     return "--type=utility" in low and "video_capture" in low
 
 
+def _foreground_exe_basename() -> str:
+    """Return lowercase basename of the current Windows foreground window's executable."""
+    if os.name != "nt":
+        return ""
+    try:
+        import win32process
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        exe = _query_exe_fast(int(pid))
+        return os.path.basename(exe).lower() if exe else ""
+    except Exception:
+        return ""
+
+
 def scan_active_browser_camera_consumers(
     own_pid: int,
     prev_ctx: dict[int, int],
@@ -296,7 +312,7 @@ def scan_active_browser_camera_consumers(
             prev = prev_ctx.get(pid)
             prev_ctx[pid] = total_ctx
             delta = (total_ctx - prev) if prev is not None else 0
-            if prev is not None and delta >= 8:
+            if prev is not None and delta >= 20:
                 cur_streak = (streaks.get(pid, 0) + 1) if streaks is not None else req
             else:
                 cur_streak = 0
@@ -480,6 +496,7 @@ class CameraPrivacyGuard:
         self._poll_count = 0
 
         self._session_allowed: dict[str, float] = {}
+        self._allow_startup_until: dict[str, float] = {}
         self._recently_denied: dict[str, float] = {}
         self._pending: dict[str, CameraAccessEvent] = {}
         self._checked_idle_pids: set[int] = set()
@@ -530,11 +547,13 @@ class CameraPrivacyGuard:
             pass
 
     def resolve_allow(self, app_key: str) -> None:
+        now = time.monotonic()
         with self._lock:
             evt = self._pending.pop(app_key, None)
-            self._session_allowed[app_key] = time.monotonic()
+            self._session_allowed[app_key] = now + 1.5
+            self._allow_startup_until[app_key] = now + 10.0
             self._recently_denied.pop(app_key, None)
-            self._external_fs_stream_until = time.monotonic() + 15.0
+            self._external_fs_stream_until = now + 15.0
         if evt is not None:
             for pid in evt.suspended_pids:
                 _resume_pid(pid)
@@ -567,7 +586,7 @@ class CameraPrivacyGuard:
                 pass
         if killed_procs:
             try:
-                psutil.wait_procs(killed_procs, timeout=0.18)
+                psutil.wait_procs(killed_procs, timeout=0.25)
             except Exception:
                 pass
 
@@ -652,13 +671,23 @@ class CameraPrivacyGuard:
                     candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
 
         if frameserver_active and now < self._external_fs_stream_until and not self._pending:
+            fg_base = _foreground_exe_basename()
+            allowed_browsers = {
+                os.path.basename(k).lower()
+                for k in self._session_allowed
+                if os.path.basename(k).lower() in BROWSER_EXE_BASES
+            }
             for app_key, label, exe_path, is_pkg, pids, cap_pids in scan_active_browser_camera_consumers(
                 self._own_pid,
                 self._browser_ctx_prev,
                 frameserver_active=True,
                 streaks=self._browser_streaks,
-                required_streak=2,
+                required_streak=3,
             ):
+                base_cand = os.path.basename(exe_path).lower()
+                # Ignore background browser WM_DEVICECHANGE wakes when another browser is actively allowed in use
+                if allowed_browsers and base_cand not in allowed_browsers and fg_base and base_cand != fg_base:
+                    continue
                 self._external_fs_stream_until = now + 15.0
                 if app_key not in candidates:
                     candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
@@ -684,9 +713,13 @@ class CameraPrivacyGuard:
         with self._lock:
             for k in list(self._session_allowed):
                 if k in active_keys:
-                    self._session_allowed[k] = now
-                elif now - self._session_allowed[k] > 1.2:
-                    self._session_allowed.pop(k, None)
+                    self._allow_startup_until.pop(k, None)
+                    self._session_allowed[k] = now + 1.5
+                else:
+                    startup_until = self._allow_startup_until.get(k, 0.0)
+                    if now >= startup_until and now >= self._session_allowed[k]:
+                        self._allow_startup_until.pop(k, None)
+                        self._session_allowed.pop(k, None)
             for k in list(self._recently_denied):
                 if now >= self._recently_denied[k]:
                     self._recently_denied.pop(k, None)
@@ -734,8 +767,10 @@ class CameraPrivacyGuard:
                     self.store.log_event("camera_blocked_always", "camera", display_name, "auto_denied")
                 continue
 
-            if is_dedicated:
-                # Close dedicated camera app BEFORE popping CameraPermissionDialog so hardware webcam is freed for Face ID!
+            is_browser_capture = (base in BROWSER_EXE_BASES and bool(cap_pids))
+            if is_dedicated or is_browser_capture:
+                # Terminate dedicated camera app or ONLY browser's isolated VideoCaptureService BEFORE
+                # popping CameraPermissionDialog so hardware webcam is freed cleanly (prevents FrameServer deadlock!)
                 self._kill_camera_event(evt)
             else:
                 targets = cap_pids if cap_pids else pids
