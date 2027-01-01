@@ -26,6 +26,7 @@ from .config_store import DATA_DIR
 
 TASK_NAME = "AppLockGuard_Protected"
 STOP_TOKEN_FILE = DATA_DIR / "stop.token"
+REOPEN_TOKEN_FILE = DATA_DIR / "reopen.token"
 RUNTIME_DIR = DATA_DIR / "runtime"
 
 FILE_ATTRIBUTE_HIDDEN = 0x02
@@ -186,6 +187,31 @@ def clear_stop_token() -> None:
         STOP_TOKEN_FILE.unlink(missing_ok=True)
     except Exception:
         pass
+
+
+def write_reopen_token(secret: str) -> None:
+    """Write a short-lived HMAC token after password-verified restart so Dashboard reopens immediately."""
+    ts = f"{time.time():.3f}"
+    sig = hmac.new(secret.encode("utf-8"), f"REOPEN:{ts}".encode("utf-8"), hashlib.sha256).hexdigest()
+    REOPEN_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    REOPEN_TOKEN_FILE.write_text(f"{ts}\n{sig}", encoding="utf-8")
+
+
+def consume_reopen_token(secret: str, max_age_sec: float = 20.0) -> bool:
+    if not REOPEN_TOKEN_FILE.is_file():
+        return False
+    try:
+        lines = REOPEN_TOKEN_FILE.read_text(encoding="utf-8").splitlines()
+        REOPEN_TOKEN_FILE.unlink(missing_ok=True)
+        if len(lines) < 2:
+            return False
+        ts_str, sig = lines[0].strip(), lines[1].strip()
+        if abs(time.time() - float(ts_str)) > max_age_sec:
+            return False
+        expected = hmac.new(secret.encode("utf-8"), f"REOPEN:{ts_str}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)
+    except Exception:
+        return False
 
 
 def is_elevated_task_installed() -> bool:

@@ -259,6 +259,7 @@ def scan_active_browser_camera_consumers(
     frameserver_active: Optional[bool] = None,
     streaks: Optional[dict[int, int]] = None,
     required_streak: int = 3,
+    out_deltas: Optional[dict[str, int]] = None,
 ) -> list[tuple[str, str, str, bool, set[int], set[int]]]:
     """Detect browsers (Chrome/Edge/Brave/Comet) actively streaming webcam via VideoCaptureService.
 
@@ -312,7 +313,7 @@ def scan_active_browser_camera_consumers(
             prev = prev_ctx.get(pid)
             prev_ctx[pid] = total_ctx
             delta = (total_ctx - prev) if prev is not None else 0
-            if prev is not None and delta >= 20:
+            if prev is not None and delta >= 22:
                 cur_streak = (streaks.get(pid, 0) + 1) if streaks is not None else req
             else:
                 cur_streak = 0
@@ -323,6 +324,8 @@ def scan_active_browser_camera_consumers(
                 exe = proc.exe() or _query_exe_fast(pid) or _name
                 app_key = normalize_exe_path(exe)
                 label = _friendly_camera_name(app_key, exe, False)
+                if out_deltas is not None:
+                    out_deltas[app_key] = max(out_deltas.get(app_key, 0), delta)
                 if app_key not in active_by_key:
                     active_by_key[app_key] = (label, exe, False, set(), set())
                 active_by_key[app_key][3].add(pid)
@@ -502,11 +505,13 @@ class CameraPrivacyGuard:
         self._checked_idle_pids: set[int] = set()
         self._browser_ctx_prev: dict[int, int] = {}
         self._browser_streaks: dict[int, int] = {}
+        self._bg_browser_hits: dict[str, int] = {}
         self._was_applock_cam: bool = False
         self._last_applock_cam_end: float = 0.0
         self._last_fs_record_id: int = _latest_frameserver_stream_record_id()
         self._applock_fs_grace_until: float = 0.0
         self._external_fs_stream_until: float = 0.0
+        self._last_non_browser_cam_ts: float = 0.0
 
     def start(self) -> None:
         if self._running:
@@ -671,29 +676,50 @@ class CameraPrivacyGuard:
                     candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
 
         if frameserver_active and now < self._external_fs_stream_until and not self._pending:
-            fg_base = _foreground_exe_basename()
-            allowed_browsers = {
-                os.path.basename(k).lower()
-                for k in self._session_allowed
-                if os.path.basename(k).lower() in BROWSER_EXE_BASES
-            }
-            for app_key, label, exe_path, is_pkg, pids, cap_pids in scan_active_browser_camera_consumers(
-                self._own_pid,
-                self._browser_ctx_prev,
-                frameserver_active=True,
-                streaks=self._browser_streaks,
-                required_streak=3,
-            ):
-                base_cand = os.path.basename(exe_path).lower()
-                # Ignore background browser WM_DEVICECHANGE wakes when another browser is actively allowed in use
-                if allowed_browsers and base_cand not in allowed_browsers and fg_base and base_cand != fg_base:
-                    continue
-                self._external_fs_stream_until = now + 15.0
-                if app_key not in candidates:
-                    candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
-                else:
-                    candidates[app_key][3].update(pids)
-                    candidates[app_key][4].update(cap_pids)
+            if (now - self._last_non_browser_cam_ts) < 2.5:
+                # Ignore WM_DEVICECHANGE wakes in browsers triggered by Windows Camera / OEM camera apps
+                self._browser_prev_clear()
+            else:
+                fg_base = _foreground_exe_basename()
+                allowed_browsers = {
+                    os.path.basename(k).lower()
+                    for k in self._session_allowed
+                    if os.path.basename(k).lower() in BROWSER_EXE_BASES
+                }
+                browser_deltas: dict[str, int] = {}
+                seen_bg: set[str] = set()
+                for app_key, label, exe_path, is_pkg, pids, cap_pids in scan_active_browser_camera_consumers(
+                    self._own_pid,
+                    self._browser_ctx_prev,
+                    frameserver_active=True,
+                    streaks=self._browser_streaks,
+                    required_streak=3,
+                    out_deltas=browser_deltas,
+                ):
+                    base_cand = os.path.basename(exe_path).lower()
+                    is_fg = (not fg_base) or (base_cand == fg_base)
+                    already_allowed_here = app_key in self._session_allowed
+                    # Background browsers only trigger if they sustain heavy frame streaming (>=35 ctx/poll for ~1.5s)
+                    # AND no other browser already holds an allowed session.
+                    if not already_allowed_here and not is_fg:
+                        if allowed_browsers and base_cand not in allowed_browsers:
+                            continue
+                        if browser_deltas.get(app_key, 35) < 35:
+                            continue
+                        seen_bg.add(app_key)
+                        hits = self._bg_browser_hits.get(app_key, 0) + 1
+                        self._bg_browser_hits[app_key] = hits
+                        if hits < 4:
+                            continue
+                    self._external_fs_stream_until = now + 15.0
+                    if app_key not in candidates:
+                        candidates[app_key] = (label, exe_path, is_pkg, pids, cap_pids)
+                    else:
+                        candidates[app_key][3].update(pids)
+                        candidates[app_key][4].update(cap_pids)
+                for k_bg in list(self._bg_browser_hits):
+                    if k_bg not in seen_bg:
+                        self._bg_browser_hits.pop(k_bg, None)
         elif not frameserver_active or now >= self._external_fs_stream_until:
             self._browser_prev_clear()
 
@@ -768,6 +794,8 @@ class CameraPrivacyGuard:
                 continue
 
             is_browser_capture = (base in BROWSER_EXE_BASES and bool(cap_pids))
+            if not is_browser_capture:
+                self._last_non_browser_cam_ts = now
             if is_dedicated or is_browser_capture:
                 # Terminate dedicated camera app or ONLY browser's isolated VideoCaptureService BEFORE
                 # popping CameraPermissionDialog so hardware webcam is freed cleanly (prevents FrameServer deadlock!)
@@ -792,6 +820,7 @@ class CameraPrivacyGuard:
     def _browser_prev_clear(self) -> None:
         self._browser_ctx_prev.clear()
         self._browser_streaks.clear()
+        self._bg_browser_hits.clear()
 
     def _poll_loop(self) -> None:
         while self._running:

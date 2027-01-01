@@ -307,6 +307,9 @@ class AppLockController:
         if cmd == "dashboard":
             self._ui_queue.put(("open_dashboard",))
             return {"ok": True}
+        if cmd == "restart_reopen":
+            self._ui_queue.put(("restart_reopen",))
+            return {"ok": True}
         if cmd == "lock_all":
             self._ui_queue.put(("lock_all",))
             return {"ok": True}
@@ -375,13 +378,13 @@ class AppLockController:
             self._master_prompt_dlg = None
             self._master_prompt_open = False
 
-    def _open_dashboard(self) -> None:
+    def _open_dashboard(self, skip_auth: bool = False) -> None:
         from applock.ui import DashboardWindow, bring_window_to_front
         if self._dashboard and self._dashboard.win.winfo_exists():
             bring_window_to_front(self._dashboard.win, keep_topmost=False)
             self._dashboard.refresh_all()
             return
-        if not self._require_master_auth("open AppLock Dashboard"):
+        if not skip_auth and not self._require_master_auth("open AppLock Dashboard"):
             return
         self._dashboard = DashboardWindow(
             parent=self.root,
@@ -490,6 +493,48 @@ class AppLockController:
         self.threat_monitor.stop()
         self.ipc.stop()
         self.tray.stop()
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _restart_and_reopen(self) -> None:
+        """Verify Master Password/Face ID, cleanly quit the running instance, and reopen fresh with Dashboard."""
+        global _SINGLETON_MUTEX_HANDLE
+        if self._exiting:
+            return
+        if not self._require_master_auth("quit and reopen AppLock Guard"):
+            return
+        self._exiting = True
+        from applock.protection import write_authorized_stop_token, write_reopen_token
+        write_authorized_stop_token(self.store.ipc_secret)
+        write_reopen_token(self.store.ipc_secret)
+        if self._watchdog_proc and self._watchdog_proc.poll() is None:
+            try:
+                self._watchdog_proc.terminate()
+            except Exception:
+                pass
+        self.guard.stop()
+        self.camera_guard.stop()
+        self.threat_monitor.stop()
+        self.ipc.stop()
+        self.tray.stop()
+        if _SINGLETON_MUTEX_HANDLE:
+            try:
+                ctypes.windll.kernel32.CloseHandle(_SINGLETON_MUTEX_HANDLE)
+                _SINGLETON_MUTEX_HANDLE = None
+            except Exception:
+                pass
+        try:
+            subprocess.Popen(
+                [_pythonw_exe(), str(APP_ENTRY)],
+                cwd=str(APP_ENTRY.parent),
+                close_fds=True,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+        except Exception:
+            pass
         try:
             self.root.quit()
             self.root.destroy()
@@ -799,6 +844,9 @@ class AppLockController:
                 elif kind == "request_exit":
                     self.root.after(5, self._request_exit)
                     return
+                elif kind == "restart_reopen":
+                    self.root.after(5, self._restart_and_reopen)
+                    return
         except queue.Empty:
             pass
         finally:
@@ -834,7 +882,7 @@ class AppLockController:
 
     def run(self) -> int:
         from applock.face_auth import get_face_engine, models_available
-        from applock.protection import clear_stop_token
+        from applock.protection import clear_stop_token, consume_reopen_token
         from applock.ui import FirstRunWizard
         if not self.store.is_initialized:
             wiz = FirstRunWizard(self.root, self.store)
@@ -844,6 +892,7 @@ class AppLockController:
             self.ipc.secret = self.store.ipc_secret
 
         clear_stop_token()
+        reopen_verified = consume_reopen_token(self.store.ipc_secret)
         from applock.security_response import harden_process_memory_access
         harden_process_memory_access()
         # Keep normal idle guard at NORMAL_PRIORITY_CLASS so background polling never starves Windows FrameServer / camera.
@@ -874,7 +923,7 @@ class AppLockController:
         ).start()
 
         if self._open_on_start:
-            self.root.after(150, self._open_dashboard)
+            self.root.after(150, lambda: self._open_dashboard(skip_auth=reopen_verified))
 
         self.root.after(35, self._process_queue)
         self.root.mainloop()
@@ -1004,13 +1053,13 @@ def main() -> int:
 
     if not _acquire_single_instance_mutex():
         if not args.daemon:
-            send_ipc_command(store.ipc_secret, {"cmd": "dashboard"})
+            send_ipc_command(store.ipc_secret, {"cmd": "restart_reopen"})
         return 0
 
     ping = send_ipc_command(store.ipc_secret, {"cmd": "ping"})
     if ping is not None and ping.get("ok"):
         if not args.daemon:
-            send_ipc_command(store.ipc_secret, {"cmd": "dashboard"})
+            send_ipc_command(store.ipc_secret, {"cmd": "restart_reopen"})
         return 0
 
     ctrl = AppLockController(store=store, open_dashboard_on_start=not args.daemon)

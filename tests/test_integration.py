@@ -557,6 +557,8 @@ class TestIntegrationPipeline(unittest.TestCase):
 
         orig_tok = prot.STOP_TOKEN_FILE
         prot.STOP_TOKEN_FILE = self.td / "stop.token"
+        orig_rtok = prot.REOPEN_TOKEN_FILE
+        prot.REOPEN_TOKEN_FILE = self.td / "reopen.token"
         try:
             self.assertFalse(prot.has_valid_stop_token(self.store.ipc_secret))
             prot.write_authorized_stop_token(self.store.ipc_secret)
@@ -564,8 +566,16 @@ class TestIntegrationPipeline(unittest.TestCase):
             self.assertFalse(prot.has_valid_stop_token("wrong-secret"))
             prot.clear_stop_token()
             self.assertFalse(prot.has_valid_stop_token(self.store.ipc_secret))
+
+            # Single-use HMAC reopen token for quit-and-reopen Desktop shortcut flow
+            prot.write_reopen_token(self.store.ipc_secret)
+            self.assertFalse(prot.consume_reopen_token("wrong-secret"))
+            prot.write_reopen_token(self.store.ipc_secret)
+            self.assertTrue(prot.consume_reopen_token(self.store.ipc_secret))
+            self.assertFalse(prot.consume_reopen_token(self.store.ipc_secret))  # consumed cleanly
         finally:
             prot.STOP_TOKEN_FILE = orig_tok
+            prot.REOPEN_TOKEN_FILE = orig_rtok
 
         # Validate Task Scheduler XML (2004/02/mit/task) both structurally and with schtasks.exe
         app_entry = ROOT / "app_lock.py"
@@ -897,14 +907,18 @@ class TestIntegrationPipeline(unittest.TestCase):
             cg._poll_once()
         self.assertEqual(len(events), 0)
 
-        # Genuine new FrameServer stream event (101 > 100) + active VideoCaptureService MUST prompt Chrome
-        # and terminate ONLY VideoCaptureService (leaving tabs alive & freeing hardware camera before Face ID!)
+        # Genuine new FrameServer stream event (101 > 100) + foreground Chrome active VideoCaptureService
+        # terminates ONLY VideoCaptureService and ignores background Comet WM_DEVICECHANGE wakeups!
+        comet_exe = r"C:\Users\RAMAKRISHNA\AppData\Local\Perplexity\Comet\Application\comet.exe"
+        norm_comet = normalize_exe_path(comet_exe)
+        comet_hit = (norm_comet, "Perplexity Comet", comet_exe, False, {55999}, {55999})
         with (
             patch.object(cg_mod, "_is_frameserver_running", return_value=True),
             patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=101),
+            patch.object(cg_mod, "_foreground_exe_basename", return_value="chrome.exe"),
             patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
             patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
-            patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
+            patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit, comet_hit]),
             patch.object(cg, "_kill_camera_event") as m_kill_init,
         ):
             cg._poll_once()
@@ -922,6 +936,7 @@ class TestIntegrationPipeline(unittest.TestCase):
             with (
                 patch.object(cg_mod, "_is_frameserver_running", return_value=True),
                 patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=102),
+                patch.object(cg_mod, "_foreground_exe_basename", return_value="chrome.exe"),
                 patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
                 patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
                 patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
