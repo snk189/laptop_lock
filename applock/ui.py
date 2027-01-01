@@ -942,6 +942,13 @@ class LockPromptDialog:
                     cap.release()
                 except Exception:
                     pass
+                try:
+                    if first_frame is not None:
+                        first_frame.fill(0)
+                    if best_intruder_frame is not None:
+                        best_intruder_frame.fill(0)
+                except Exception:
+                    pass
                 first_frame = None
                 best_intruder_frame = None
 
@@ -1903,6 +1910,13 @@ class CameraPermissionDialog:
                     cap.release()
                 except Exception:
                     pass
+                try:
+                    if frame is not None:
+                        frame.fill(0)
+                    if first_frame is not None:
+                        first_frame.fill(0)
+                except Exception:
+                    pass
                 frame = None
                 first_frame = None
 
@@ -2451,6 +2465,20 @@ class DashboardWindow:
             font=(FONT, 9),
         ).pack(anchor="w", padx=14, pady=2)
 
+        self._threat_mon_var = tk.BooleanVar(value=bool(self.store.get_setting("system_threat_monitor", True)))
+        tk.Checkbutton(
+            scard,
+            text="System-Wide Threat & Malware Monitor (Defender alerts, ransomware/dumper & persistence watch)",
+            variable=self._threat_mon_var,
+            command=lambda: self.store.update_settings({"system_threat_monitor": bool(self._threat_mon_var.get())}),
+            bg=SURFACE,
+            fg=TEXT,
+            selectcolor=SURFACE_ALT,
+            activebackground=SURFACE,
+            activeforeground=TEXT,
+            font=(FONT, 9),
+        ).pack(anchor="w", padx=14, pady=2)
+
         esc_row = tk.Frame(scard, bg=SURFACE)
         esc_row.pack(fill="x", padx=16, pady=(4, 8))
         self._crit_sd_var = tk.BooleanVar(value=bool(self.store.get_setting("shutdown_on_tamper_burst", True)))
@@ -2506,9 +2534,9 @@ class DashboardWindow:
         tk.Label(
             ncard,
             text=(
-                "Encryption & Protection: Passwords & security answers are Argon2id-hashed; config, face vectors, activity log, "
-                "and intruder snapshots are AES-256-GCM encrypted with a DPAPI key. Windows 11 blocks unsigned kernel drivers (DSE), "
-                "so use Admin Background Task + Stealth Tray + Watchdog + Lock Task Manager to prevent non-password termination."
+                "Encryption & RAM Protection: Passwords & security answers are Argon2id-hashed; config, face vectors, activity log, "
+                "and intruder snapshots are AES-256-GCM encrypted with a DPAPI key. Live RAM secrets are sealed with Windows "
+                "CryptProtectMemory, crash dumps are disabled, and the Process DACL blocks non-SYSTEM VM_READ/dumping."
             ),
             bg="#172033",
             fg=TEXT_MUTED,

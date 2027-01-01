@@ -237,6 +237,7 @@ class AppLockController:
         import tkinter as tk
         from applock.camera_guard import CameraPrivacyGuard
         from applock.guard import AppLockGuard
+        from applock.threat_monitor import SystemThreatMonitor
         from applock.tray import TrayIcon
         from applock.ui import enable_dpi_awareness
 
@@ -265,6 +266,10 @@ class AppLockController:
             store=self.store,
             is_guard_enabled=lambda: self.guard.is_enabled,
             on_permission_required=lambda evt: self._ui_queue.put(("camera_perm", evt)),
+        )
+        self.threat_monitor = SystemThreatMonitor(
+            store=self.store,
+            on_threat_detected=lambda tgt, det, act: self._ui_queue.put(("system_threat", tgt, det, act)),
         )
         self.ipc = IPCServer(secret=self.store.ipc_secret, handler=self._handle_ipc)
         self.tray = TrayIcon(
@@ -479,6 +484,7 @@ class AppLockController:
                 pass
         self.guard.stop()
         self.camera_guard.stop()
+        self.threat_monitor.stop()
         self.ipc.stop()
         self.tray.stop()
         try:
@@ -502,6 +508,7 @@ class AppLockController:
                 pass
         self.guard.stop()
         self.camera_guard.stop()
+        self.threat_monitor.stop()
         self.ipc.stop()
         self.tray.stop()
         if _SINGLETON_MUTEX_HANDLE:
@@ -770,6 +777,13 @@ class AppLockController:
                     self._warm_ifeo_gate(item[1], item[2])
                 elif kind == "camera_perm":
                     self.root.after(5, lambda e=item[1]: self._handle_camera_permission(e))
+                elif kind == "system_threat":
+                    _, tgt, det, act = item
+                    self.tray.show_notification(
+                        "SYSTEM THREAT DETECTED",
+                        f"{tgt}: {det[:90]} ({act})",
+                    )
+                    self.root.after(100, self._maybe_notify_breaches)
                 elif kind == "notify_intruders_balloon":
                     cnt = self.store.count_unseen_intruders()
                     if cnt > 0:
@@ -827,6 +841,8 @@ class AppLockController:
             self.ipc.secret = self.store.ipc_secret
 
         clear_stop_token()
+        from applock.security_response import harden_process_memory_access
+        harden_process_memory_access()
         # Keep normal idle guard at NORMAL_PRIORITY_CLASS so background polling never starves Windows FrameServer / camera.
         # High/Realtime priority boost is reserved for active tamper/malware escalation in security_response.py.
         # Ensure persisted flag cannot keep AppLock paused across restarts
@@ -835,6 +851,7 @@ class AppLockController:
         self.ipc.start()
         self.guard.start()
         self.camera_guard.start()
+        self.threat_monitor.start()
         self.tray.start()
 
         # Notify immediately on Windows sign-in / startup if any serious breach or intruder occurred!

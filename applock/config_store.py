@@ -67,6 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "shutdown_on_tamper_burst": True,
         "tamper_shutdown_threshold": 2,
         "high_priority_mode": True,
+        "system_threat_monitor": True,
     },
     # Encoded SFace 128-d L2-normalized embeddings (no raw photos stored)
     "face_embeddings": [],
@@ -140,6 +141,37 @@ def dpapi_encrypt(plaintext: bytes) -> bytes:
         _kernel32.LocalFree(out_blob.pbData)
 
 
+def dpapi_protect_memory(raw: bytes) -> bytes:
+    """Encrypt secret bytes in RAM using Windows CryptProtectMemory (SAME_PROCESS scope)."""
+    if os.name != "nt" or _crypt32 is None:
+        return raw
+    header = len(raw).to_bytes(4, "big")
+    rem = (4 + len(raw)) % 16
+    total_pad = (16 - rem) if rem else 0
+    buf = ctypes.create_string_buffer(header + raw + (b"\x00" * total_pad), 4 + len(raw) + total_pad)
+    if not _crypt32.CryptProtectMemory(buf, len(buf), 0):  # CRYPTPROTECTMEMORY_SAME_PROCESS = 0
+        return raw
+    sealed = bytes(buf)
+    ctypes.memset(buf, 0, len(buf))
+    return sealed
+
+
+def dpapi_unprotect_memory(sealed: bytes) -> bytes:
+    """Decrypt secret bytes previously sealed in RAM with dpapi_protect_memory."""
+    if os.name != "nt" or _crypt32 is None or not sealed:
+        return sealed
+    if len(sealed) % 16 != 0:
+        return sealed
+    buf = ctypes.create_string_buffer(sealed, len(sealed))
+    if not _crypt32.CryptUnprotectMemory(buf, len(buf), 0):
+        raise ctypes.WinError()
+    try:
+        raw_len = int.from_bytes(buf.raw[:4], "big")
+        return bytes(buf.raw[4:4 + raw_len])
+    finally:
+        ctypes.memset(buf, 0, len(buf))
+
+
 def dpapi_decrypt(ciphertext: bytes, entropy: bytes = _ENTROPY) -> bytes:
     """Decrypt bytes previously encrypted by dpapi_encrypt."""
     if _crypt32 is None:
@@ -159,6 +191,37 @@ def dpapi_decrypt(ciphertext: bytes, entropy: bytes = _ENTROPY) -> bytes:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
         _kernel32.LocalFree(out_blob.pbData)
+
+
+def dpapi_protect_memory(raw: bytes) -> bytes:
+    """Encrypt secret bytes in RAM using Windows CryptProtectMemory (SAME_PROCESS scope)."""
+    if os.name != "nt" or _crypt32 is None:
+        return raw
+    header = len(raw).to_bytes(4, "big")
+    rem = (4 + len(raw)) % 16
+    total_pad = (16 - rem) if rem else 0
+    buf = ctypes.create_string_buffer(header + raw + (b"\x00" * total_pad), 4 + len(raw) + total_pad)
+    if not _crypt32.CryptProtectMemory(buf, len(buf), 0):  # CRYPTPROTECTMEMORY_SAME_PROCESS = 0
+        return raw
+    sealed = bytes(buf)
+    ctypes.memset(buf, 0, len(buf))
+    return sealed
+
+
+def dpapi_unprotect_memory(sealed: bytes) -> bytes:
+    """Decrypt secret bytes previously sealed in RAM with dpapi_protect_memory."""
+    if os.name != "nt" or _crypt32 is None or not sealed:
+        return sealed
+    if len(sealed) % 16 != 0:
+        return sealed
+    buf = ctypes.create_string_buffer(sealed, len(sealed))
+    if not _crypt32.CryptUnprotectMemory(buf, len(buf), 0):
+        raise ctypes.WinError()
+    try:
+        raw_len = int.from_bytes(buf.raw[:4], "big")
+        return bytes(buf.raw[4:4 + raw_len])
+    finally:
+        ctypes.memset(buf, 0, len(buf))
 
 
 def _aead_encrypt(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
@@ -228,11 +291,38 @@ class ConfigStore:
         self.audit_path = Path(audit_path)
         self.key_path = Path(key_path) if key_path else (self.path.parent / "master.key.dpapi")
         self._lock = threading.RLock()
-        self._aes_key: bytes = self._load_or_create_key()
+        self._aes_key_sealed: bytes = dpapi_protect_memory(self._load_or_create_key())
+        self._sealed_mem: dict[str, bytes] = {}
         self._data: dict[str, Any] = self._load_unlocked()
+        self._seal_sensitive_ram_fields()
         self._fail_state: dict[str, tuple[int, float]] = {}  # key -> (fails, locked_until_ts)
         self._generation: int = 0
         self._change_callbacks: list[Callable[[], None]] = []
+
+    def _seal_sensitive_ram_fields(self) -> None:
+        """Encrypt master hash, security answer hash, IPC secret, and face vectors in RAM."""
+        for field_name in ("master_password_hash", "security_answer_hash", "ipc_secret", "face_embeddings"):
+            val = self._data.get(field_name)
+            if val:
+                raw = json.dumps(val).encode("utf-8")
+                self._sealed_mem[field_name] = dpapi_protect_memory(raw)
+                self._data[field_name] = [] if field_name == "face_embeddings" else None
+            else:
+                self._sealed_mem.pop(field_name, None)
+
+    def _unseal_field(self, field_name: str, default: Any = None) -> Any:
+        blob = self._sealed_mem.get(field_name)
+        if not blob:
+            return self._data.get(field_name, default)
+        raw = dpapi_unprotect_memory(blob)
+        return json.loads(raw.decode("utf-8"))
+
+    def _set_sealed_field(self, field_name: str, value: Any) -> None:
+        if value:
+            self._sealed_mem[field_name] = dpapi_protect_memory(json.dumps(value).encode("utf-8"))
+        else:
+            self._sealed_mem.pop(field_name, None)
+        self._data[field_name] = [] if field_name == "face_embeddings" else None
 
     def _load_or_create_key(self) -> bytes:
         if self.key_path.is_file():
@@ -276,7 +366,7 @@ class ConfigStore:
         raw = self.path.read_bytes()
         parsed: dict[str, Any]
         if raw.startswith(_MAGIC_V2):
-            plaintext = _aead_decrypt(self._aes_key, raw, _AAD_CONFIG)
+            plaintext = _aead_decrypt(dpapi_unprotect_memory(self._aes_key_sealed), raw, _AAD_CONFIG)
             parsed = json.loads(plaintext.decode("utf-8"))
         else:
             # Backward compatibility for v1 DPAPI-only configs (auto-upgrades on save)
@@ -299,14 +389,21 @@ class ConfigStore:
     def reload(self) -> None:
         with self._lock:
             self._data = self._load_unlocked()
+            self._seal_sensitive_ram_fields()
             self._generation += 1
 
     def save(self) -> None:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._data["version"] = 2
-            payload = json.dumps(self._data, indent=2).encode("utf-8")
-            encrypted = _aead_encrypt(self._aes_key, payload, _AAD_CONFIG)
+            export_data = dict(self._data)
+            export_data["version"] = 2
+            for field_name in ("master_password_hash", "security_answer_hash", "ipc_secret", "face_embeddings"):
+                if field_name in self._sealed_mem:
+                    export_data[field_name] = self._unseal_field(
+                        field_name, [] if field_name == "face_embeddings" else None
+                    )
+            payload = json.dumps(export_data, indent=2).encode("utf-8")
+            encrypted = _aead_encrypt(dpapi_unprotect_memory(self._aes_key_sealed), payload, _AAD_CONFIG)
             tmp = self.path.with_suffix(".dpapi.tmp")
             tmp.write_bytes(encrypted)
             os.replace(tmp, self.path)
@@ -316,28 +413,31 @@ class ConfigStore:
     @property
     def is_initialized(self) -> bool:
         with self._lock:
-            return bool(self._data.get("master_password_hash"))
+            return bool(self._sealed_mem.get("master_password_hash") or self._data.get("master_password_hash"))
 
     @property
     def ipc_secret(self) -> str:
         with self._lock:
-            return str(self._data.get("ipc_secret") or "")
+            return str(self._unseal_field("ipc_secret", "") or "")
 
     def set_master_password(self, password: str) -> None:
         with self._lock:
-            self._data["master_password_hash"] = hash_password(password)
-            if not self._data.get("ipc_secret"):
-                self._data["ipc_secret"] = secrets.token_hex(24)
+            self._set_sealed_field("master_password_hash", hash_password(password))
+            if not self._unseal_field("ipc_secret", ""):
+                self._set_sealed_field("ipc_secret", secrets.token_hex(24))
             self.save()
 
     def verify_master_password(self, password: str) -> bool:
         with self._lock:
-            return verify_password(password, self._data.get("master_password_hash"))
+            return verify_password(password, self._unseal_field("master_password_hash", None))
 
     @property
     def has_security_question(self) -> bool:
         with self._lock:
-            return bool(self._data.get("security_question") and self._data.get("security_answer_hash"))
+            return bool(
+                self._data.get("security_question")
+                and (self._sealed_mem.get("security_answer_hash") or self._data.get("security_answer_hash"))
+            )
 
     def get_security_question(self) -> str:
         with self._lock:
@@ -352,13 +452,13 @@ class ConfigStore:
             raise ValueError("Security answer must be at least 2 characters.")
         with self._lock:
             self._data["security_question"] = q
-            self._data["security_answer_hash"] = hash_password(norm_a)
+            self._set_sealed_field("security_answer_hash", hash_password(norm_a))
             self.save()
 
     def verify_security_answer(self, answer: str) -> bool:
         norm_a = _normalize_answer(answer)
         with self._lock:
-            return verify_password(norm_a, self._data.get("security_answer_hash"))
+            return verify_password(norm_a, self._unseal_field("security_answer_hash", None))
 
     # --- Settings ---
     def get_setting(self, key: str, default: Any = None) -> Any:
@@ -377,17 +477,18 @@ class ConfigStore:
     # --- Face embeddings ---
     def get_face_embeddings(self) -> list[list[float]]:
         with self._lock:
-            return [list(e) for e in self._data.get("face_embeddings", [])]
+            vecs = self._unseal_field("face_embeddings", [])
+            return [list(e) for e in (vecs or [])]
 
     def set_face_embeddings(self, embeddings: list[list[float]]) -> None:
         with self._lock:
-            self._data["face_embeddings"] = [[float(x) for x in e] for e in embeddings]
+            self._set_sealed_field("face_embeddings", [[float(x) for x in e] for e in embeddings])
             self.save()
 
     @property
     def has_face_enrolled(self) -> bool:
         with self._lock:
-            return len(self._data.get("face_embeddings", [])) > 0
+            return bool(self._sealed_mem.get("face_embeddings")) or len(self._data.get("face_embeddings", [])) > 0
 
     # --- Chrome profile locks ---
     def set_chrome_lock(
@@ -517,7 +618,7 @@ class ConfigStore:
         """Lock exe_path using the existing Argon2id master password hash + Face ID."""
         norm = normalize_exe_path(exe_path)
         with self._lock:
-            pw_hash = self._data.get("master_password_hash", "")
+            pw_hash = self._unseal_field("master_password_hash", "")
             if not pw_hash:
                 raise ValueError("Master password must be set first.")
             self._data["apps"][norm] = {
@@ -695,7 +796,7 @@ class ConfigStore:
             return []
         try:
             raw = self.audit_path.read_bytes()
-            plain = _aead_decrypt(self._aes_key, raw, _AAD_AUDIT)
+            plain = _aead_decrypt(dpapi_unprotect_memory(self._aes_key_sealed), raw, _AAD_AUDIT)
             data = json.loads(plain.decode("utf-8"))
             return data if isinstance(data, list) else []
         except Exception:
@@ -704,7 +805,7 @@ class ConfigStore:
     def _write_audit_list_unlocked(self, entries: list[dict[str, str]]) -> None:
         self.audit_path.parent.mkdir(parents=True, exist_ok=True)
         trimmed = entries[-300:]
-        enc = _aead_encrypt(self._aes_key, json.dumps(trimmed).encode("utf-8"), _AAD_AUDIT)
+        enc = _aead_encrypt(dpapi_unprotect_memory(self._aes_key_sealed), json.dumps(trimmed).encode("utf-8"), _AAD_AUDIT)
         tmp = self.audit_path.with_suffix(".enc.tmp")
         tmp.write_bytes(enc)
         os.replace(tmp, self.audit_path)
@@ -755,7 +856,7 @@ class ConfigStore:
         enc_file = self.intruders_dir / f"{entry_id}.enc"
         with self._lock:
             self.intruders_dir.mkdir(parents=True, exist_ok=True)
-            enc_blob = _aead_encrypt(self._aes_key, jpg_bytes, _AAD_INTRUDER)
+            enc_blob = _aead_encrypt(dpapi_unprotect_memory(self._aes_key_sealed), jpg_bytes, _AAD_INTRUDER)
             tmp = enc_file.with_suffix(".enc.tmp")
             tmp.write_bytes(enc_blob)
             os.replace(tmp, enc_file)
@@ -791,7 +892,7 @@ class ConfigStore:
         if not fpath.is_file():
             return None
         try:
-            return _aead_decrypt(self._aes_key, fpath.read_bytes(), _AAD_INTRUDER)
+            return _aead_decrypt(dpapi_unprotect_memory(self._aes_key_sealed), fpath.read_bytes(), _AAD_INTRUDER)
         except Exception:
             return None
 

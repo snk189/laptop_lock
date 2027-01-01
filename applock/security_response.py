@@ -20,8 +20,19 @@ HIGH_PRIORITY_CLASS = 0x00000080
 ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
 REALTIME_PRIORITY_CLASS = 0x00000100
 
-TOKEN_ADJUST_PRIVILEGES = 0x0020
+SEM_FAILCRITICALERRORS = 0x0001
+SEM_NOGPFAULTERRORBOX = 0x0002
+SEM_NOOPENFILEERRORBOX = 0x8000
+WER_FAULT_REPORTING_NO_UI = 0x0020
+WER_FAULT_REPORTING_DISABLE_SNAPSHOT_THREAD = 0x0008
+
 TOKEN_QUERY = 0x0008
+TOKEN_USER_CLASS = 1
+DACL_SECURITY_INFORMATION = 0x00000004
+PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+SE_KERNEL_OBJECT = 6
+
+TOKEN_ADJUST_PRIVILEGES = 0x0020
 SE_PRIVILEGE_ENABLED = 0x00000002
 
 EWX_POWEROFF = 0x00000008
@@ -68,6 +79,87 @@ def boost_process_priority(realtime: bool = False) -> bool:
         return False
     except Exception:
         return False
+
+
+def harden_process_memory_access() -> dict[str, bool]:
+    """Protect AppLock Guard RAM against crash dumps, WER snapshots, and non-SYSTEM VM_READ/VM_WRITE."""
+    status = {"error_mode": False, "wer_disabled": False, "dep": False, "dacl_hardened": False}
+    if os.name != "nt":
+        return status
+
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+
+    try:
+        kernel32.SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)
+        status["error_mode"] = True
+    except Exception:
+        pass
+
+    try:
+        wer_flags = getattr(kernel32, "WerSetFlags", None)
+        if wer_flags is not None:
+            status["wer_disabled"] = (wer_flags(WER_FAULT_REPORTING_NO_UI | WER_FAULT_REPORTING_DISABLE_SNAPSHOT_THREAD) == 0)
+    except Exception:
+        pass
+
+    try:
+        set_dep = getattr(kernel32, "SetProcessDEPPolicy", None)
+        if set_dep is not None:
+            status["dep"] = bool(set_dep(1))
+    except Exception:
+        pass
+
+    # Lock Process DACL: SYSTEM & Builtin Admins retain full access; User SID loses PROCESS_VM_READ/WRITE/TERMINATE/DUP_HANDLE
+    try:
+        kernel32.GetCurrentProcess.restype = wt.HANDLE
+        hproc = kernel32.GetCurrentProcess()
+        htok = wt.HANDLE()
+        if advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htok)):
+            try:
+                needed = wt.DWORD(0)
+                advapi32.GetTokenInformation(htok, TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
+                if needed.value > 0:
+                    buf = ctypes.create_string_buffer(needed.value)
+                    if advapi32.GetTokenInformation(htok, TOKEN_USER_CLASS, buf, needed.value, ctypes.byref(needed)):
+                        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents
+                        sid_str = wt.LPWSTR()
+                        if advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str)):
+                            try:
+                                user_sid = sid_str.value
+                            finally:
+                                kernel32.LocalFree(sid_str)
+                            # Grant SYSTEM + Admins full control, User SID only SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION (0x101000)
+                            sddl = f"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x101000;;;{user_sid})"
+                            psd = ctypes.c_void_p()
+                            if advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                                sddl, 1, ctypes.byref(psd), None
+                            ):
+                                try:
+                                    dacl_present = wt.BOOL(0)
+                                    pdacl = ctypes.c_void_p()
+                                    dacl_defaulted = wt.BOOL(0)
+                                    if advapi32.GetSecurityDescriptorDacl(
+                                        psd, ctypes.byref(dacl_present), ctypes.byref(pdacl), ctypes.byref(dacl_defaulted)
+                                    ) and dacl_present.value:
+                                        rc = advapi32.SetSecurityInfo(
+                                            hproc,
+                                            SE_KERNEL_OBJECT,
+                                            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                            None,
+                                            None,
+                                            pdacl,
+                                            None,
+                                        )
+                                        status["dacl_hardened"] = (rc == 0)
+                                finally:
+                                    kernel32.LocalFree(psd)
+            finally:
+                kernel32.CloseHandle(htok)
+    except Exception:
+        pass
+
+    return status
 
 
 def _enable_shutdown_privilege() -> bool:

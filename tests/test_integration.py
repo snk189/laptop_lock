@@ -876,17 +876,31 @@ class TestIntegrationPipeline(unittest.TestCase):
             )
 
         events: list[CameraAccessEvent] = []
-        cg = CameraPrivacyGuard(
-            store=self.store,
-            is_guard_enabled=lambda: True,
-            on_permission_required=lambda evt: events.append(evt),
-        )
+        with patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=100):
+            cg = CameraPrivacyGuard(
+                store=self.store,
+                is_guard_enabled=lambda: True,
+                on_permission_required=lambda evt: events.append(evt),
+            )
         chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
         norm_chrome = normalize_exe_path(chrome_exe)
         browser_hit = (norm_chrome, "Google Chrome", chrome_exe, False, {55123}, {55123})
 
+        # Linger after AppLock Face ID without new FrameServer stream record MUST NOT prompt Chrome
         with (
             patch.object(cg_mod, "_is_frameserver_running", return_value=True),
+            patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=100),
+            patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
+            patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
+            patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
+        ):
+            cg._poll_once()
+        self.assertEqual(len(events), 0)
+
+        # Genuine new FrameServer stream event (101 > 100) + active VideoCaptureService MUST prompt Chrome
+        with (
+            patch.object(cg_mod, "_is_frameserver_running", return_value=True),
+            patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=101),
             patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
             patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
             patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
@@ -900,12 +914,13 @@ class TestIntegrationPipeline(unittest.TestCase):
         self.assertEqual(events[0].capture_pids, {55123})
         self.assertEqual(events[0].suspended_pids, {55123})
 
-        # Denying once triggers 2.5s auto-kill protection against immediate getUserMedia retry
+        # Denying once triggers 4s auto-kill protection against immediate getUserMedia retry
         with patch.object(cg, "_kill_camera_event") as m_kill:
             cg.resolve_deny(norm_chrome, deny_always=False)
             self.assertEqual(m_kill.call_count, 1)
             with (
                 patch.object(cg_mod, "_is_frameserver_running", return_value=True),
+                patch.object(cg_mod, "_latest_frameserver_stream_record_id", return_value=102),
                 patch.object(cg_mod, "scan_active_webcam_consumers", return_value=[]),
                 patch.object(cg_mod, "scan_live_camera_processes", return_value=[]),
                 patch.object(cg_mod, "scan_active_browser_camera_consumers", return_value=[browser_hit]),
@@ -913,6 +928,52 @@ class TestIntegrationPipeline(unittest.TestCase):
                 cg._poll_once()
             self.assertEqual(m_kill.call_count, 2)
             self.assertEqual(len(events), 1)  # Auto-killed without re-spamming prompt
+
+    def test_17_ram_hardening_and_system_threat_monitor(self) -> None:
+        """Verify CryptProtectMemory RAM sealing, process hardening, and low-CPU SystemThreatMonitor."""
+        from unittest.mock import patch
+        from applock.config_store import dpapi_protect_memory, dpapi_unprotect_memory
+        import applock.security_response as sec
+        import applock.threat_monitor as tm_mod
+        from applock.threat_monitor import SystemThreatMonitor, inspect_command_for_threat
+
+        # 1. RAM DPAPI sealing roundtrip & ConfigStore does not expose plaintext secrets in _data dict
+        sealed = dpapi_protect_memory(b"super-secret-key-material")
+        self.assertNotIn(b"super-secret-key-material", sealed)
+        self.assertEqual(dpapi_unprotect_memory(sealed), b"super-secret-key-material")
+
+        self.store.set_face_embeddings([[0.1] * 128])
+        self.assertIsNone(self.store._data.get("master_password_hash"))
+        self.assertIsNone(self.store._data.get("ipc_secret"))
+        self.assertEqual(self.store._data.get("face_embeddings"), [])
+        self.assertTrue(self.store.verify_master_password("MasterTest#99"))
+        self.assertEqual(len(self.store.get_face_embeddings()), 1)
+
+        # 2. Threat heuristics & SystemThreatMonitor escalation
+        self.assertIsNotNone(inspect_command_for_threat("vssadmin.exe delete shadows /all /quiet"))
+        self.assertIsNotNone(inspect_command_for_threat("procdump64.exe -ma lsass.exe out.dmp"))
+        self.assertIsNone(inspect_command_for_threat(r'"C:\Program Files\Google\Chrome\Application\chrome.exe"'))
+
+        threats: list[tuple[str, str, str]] = []
+        mon = SystemThreatMonitor(self.store, on_threat_detected=lambda t, d, a: threats.append((t, d, a)))
+        with (
+            patch.object(tm_mod, "_query_latest_defender_record_id", return_value=10),
+            patch.object(tm_mod, "check_os_security_tampering", return_value=[]),
+        ):
+            mon._last_defender_rec_id = 10
+            mon._seen_pids = {100}
+
+        with (
+            patch.object(tm_mod, "_query_new_defender_threats", return_value=(11, [(1116, "Windows Defender Event 1116: Trojan:Win32/Test")])),
+            patch.object(tm_mod, "check_os_security_tampering", return_value=[]),
+            patch.object(mon, "_snapshot_pids", return_value={100}),
+            patch.object(sec, "invoke_windows_security_and_lock", return_value=True),
+        ):
+            mon.poll_once()
+
+        self.assertEqual(len(threats), 1)
+        self.assertEqual(threats[0][0], "Windows Defender Threat")
+        self.assertEqual(threats[0][2], "security_invoked")
 
     def _drive_cam_dialog(self, root: tk.Tk) -> None:
         for w in root.winfo_children():
