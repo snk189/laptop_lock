@@ -253,6 +253,7 @@ class AppLockController:
         self._intruder_dlg = None
         self._breach_dlg = None
         self._master_prompt_open = False
+        self._master_prompt_dlg = None
         self._cam_perm_open = False
         self._exiting = False
 
@@ -346,8 +347,10 @@ class AppLockController:
         return {"ok": False, "error": "unknown_cmd"}
 
     def _require_master_auth(self, action_label: str) -> bool:
-        from applock.ui import LockPromptDialog
+        from applock.ui import LockPromptDialog, bring_window_to_front
         if self._master_prompt_open:
+            if self._master_prompt_dlg is not None and self._master_prompt_dlg.win.winfo_exists():
+                bring_window_to_front(self._master_prompt_dlg.win, keep_topmost=True)
             return False
         self._master_prompt_open = True
         try:
@@ -363,23 +366,23 @@ class AppLockController:
                 on_reset_password=self.store.set_master_password,
                 use_shield=False,
             )
+            self._master_prompt_dlg = dlg
             res = dlg.wait_modal()
             if res:
                 self.root.after(200, self._maybe_notify_intruders)
             return bool(res)
         finally:
+            self._master_prompt_dlg = None
             self._master_prompt_open = False
 
     def _open_dashboard(self) -> None:
+        from applock.ui import DashboardWindow, bring_window_to_front
         if self._dashboard and self._dashboard.win.winfo_exists():
-            self._dashboard.win.deiconify()
-            self._dashboard.win.lift()
-            self._dashboard.win.focus_force()
+            bring_window_to_front(self._dashboard.win, keep_topmost=False)
             self._dashboard.refresh_all()
             return
         if not self._require_master_auth("open AppLock Dashboard"):
             return
-        from applock.ui import DashboardWindow
         self._dashboard = DashboardWindow(
             parent=self.root,
             store=self.store,
@@ -966,6 +969,12 @@ def main() -> int:
     if args.toggle_pause:
         send_ipc_command(store.ipc_secret, {"cmd": "toggle_guard"})
         return 0
+    if os.name == "nt":
+        try:
+            # Transfer foreground activation permission from this clicked shortcut to the background daemon
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        except Exception:
+            pass
     if args.ifeo_gate:
         target = args.ifeo_gate[0]
         extra = args.ifeo_gate[1:]

@@ -105,19 +105,39 @@ def _autosize_and_center(win: tk.Toplevel | tk.Tk, min_w: int, min_h: int = 200)
     win.geometry(f"{w}x{h}+{x}+{y}")
 
 
-def _force_foreground_focus(win: tk.Toplevel, focus_widget: Optional[tk.Widget] = None) -> None:
-    """Safely bring prompt to front & focus entry WITHOUT AttachThreadInput (never deadlocks)."""
+def bring_window_to_front(
+    win: tk.Toplevel,
+    focus_widget: Optional[tk.Widget] = None,
+    keep_topmost: bool = False,
+) -> None:
+    """Restore if minimized and reliably raise window above Explorer/Desktop/other windows."""
     try:
         win.deiconify()
+        win.update_idletasks()
         win.lift()
-        win.attributes("-topmost", True)
         if os.name == "nt":
             user32 = ctypes.windll.user32
             hwnd = win.winfo_id()
             parent_hwnd = user32.GetParent(hwnd)
             target_hwnd = parent_hwnd if parent_hwnd else hwnd
+            SW_SHOW = 5
+            SW_RESTORE = 9
+            HWND_TOPMOST = -1
+            HWND_NOTOPMOST = -2
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_SHOWWINDOW = 0x0040
+            if win32gui.IsIconic(target_hwnd):
+                user32.ShowWindow(target_hwnd, SW_RESTORE)
+            else:
+                user32.ShowWindow(target_hwnd, SW_SHOW)
+            user32.SetWindowPos(target_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            if not keep_topmost:
+                user32.SetWindowPos(target_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
             user32.BringWindowToTop(target_hwnd)
             user32.SetForegroundWindow(target_hwnd)
+        if keep_topmost:
+            win.attributes("-topmost", True)
         win.focus_force()
         if focus_widget is not None:
             focus_widget.focus_force()
@@ -130,6 +150,11 @@ def _force_foreground_focus(win: tk.Toplevel, focus_widget: Optional[tk.Widget] 
                 focus_widget.focus_set()
         except Exception:
             pass
+
+
+def _force_foreground_focus(win: tk.Toplevel, focus_widget: Optional[tk.Widget] = None) -> None:
+    """Safely bring prompt to front & focus entry WITHOUT AttachThreadInput (never deadlocks)."""
+    bring_window_to_front(win, focus_widget=focus_widget, keep_topmost=True)
 
 
 def _bind_submit(win: tk.Misc, fn: Callable[[], None], extra_widgets: tuple[tk.Widget, ...] = ()) -> None:
@@ -2135,6 +2160,7 @@ class DashboardWindow:
         self._build_log_tab()
 
         self.refresh_all()
+        self.win.after(20, lambda: bring_window_to_front(self.win, keep_topmost=False))
 
     def _build_header(self) -> None:
         hdr = tk.Frame(self.win, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
